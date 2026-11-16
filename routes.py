@@ -1,6 +1,7 @@
 """REST endpoints under /prompt_library/* (also reachable as /api/prompt_library/*)."""
 import asyncio
 import functools
+import json
 import sqlite3
 
 from aiohttp import web
@@ -21,16 +22,37 @@ def _int(value, default):
 async def _body(request):
     try:
         data = await request.json()
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    except Exception as exc:
+        raise web.HTTPBadRequest(text=json.dumps({'error': 'Body must be valid JSON'}),
+                                 content_type='application/json') from exc
+    if not isinstance(data, dict):
+        raise web.HTTPBadRequest(text=json.dumps({'error': 'Body must be a JSON object'}),
+                                 content_type='application/json')
+    return data
 
 
 def _error(message, status=400):
     return web.json_response({"error": message}, status=status)
 
 
+def guarded(fn):
+    @functools.wraps(fn)
+    async def wrapped(request):
+        try:
+            return await fn(request)
+        except db.RecoveryRequired as exc:
+            return _error(str(exc), 503)
+        except service.JobCapacityError as exc:
+            return web.json_response({'error': str(exc)}, status=429, headers={'Retry-After': '30'})
+        except KeyError:
+            return _error('Not found',404)
+        except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
+            return _error(str(exc),400)
+    return wrapped
+
+
 @routes.get("/prompt_library/list")
+@guarded
 async def list_prompts(request):
     q = request.rel_url.query
     return web.json_response(await asyncio.to_thread(db.list_prompts,
@@ -39,11 +61,13 @@ async def list_prompts(request):
 
 
 @routes.get("/prompt_library/files/{id}")
+@guarded
 async def prompt_files(request):
     return web.json_response({"files": await asyncio.to_thread(db.prompt_files,_int(request.match_info["id"], 0))})
 
 
 @routes.get("/prompt_library/thumb/{id}")
+@guarded
 async def thumb(request):
     path = await asyncio.to_thread(db.thumb_path, _int(request.match_info["id"], 0))
     if not await asyncio.to_thread(db.valid_thumb,path):
@@ -52,6 +76,7 @@ async def thumb(request):
 
 
 @routes.post("/prompt_library/scan")
+@guarded
 async def scan(request):
     body = await _body(request)
     preferences = await asyncio.to_thread(library.settings)
@@ -60,11 +85,13 @@ async def scan(request):
 
 
 @routes.get("/prompt_library/status")
+@guarded
 async def scan_status(request):
     return web.json_response(scanner.get_status())
 
 
 @routes.post("/prompt_library/save")
+@guarded
 async def save(request):
     body = await _body(request)
     data = {"positive": str(body.get("positive") or ""), "negative": str(body.get("negative") or "")}
@@ -76,6 +103,7 @@ async def save(request):
 
 
 @routes.post("/prompt_library/save_workflow")
+@guarded
 async def save_workflow(request):
     """Body: {"prompt": <API-format graph from app.graphToPrompt()>}"""
     body = await _body(request)
@@ -87,6 +115,7 @@ async def save_workflow(request):
 
 
 @routes.post("/prompt_library/update/{id}")
+@guarded
 async def update(request):
     try:
         pid = await asyncio.to_thread(db.update_prompt,_int(request.match_info["id"], 0), await _body(request))
@@ -98,33 +127,27 @@ async def update(request):
 
 
 @routes.post("/prompt_library/delete/{id}")
+@guarded
 async def delete(request):
     await asyncio.to_thread(db.delete_prompt,_int(request.match_info["id"], 0))
     return web.json_response({"ok": True})
 
 
 @routes.get("/prompt_library/report")
+@guarded
 async def report(request):
-    return web.json_response({"scan": scanner.get_status(), "files": await asyncio.to_thread(db.scan_report)})
+    result = await asyncio.to_thread(db.paged_report, max(0, _int(request.query.get('offset'), 0)),
+                                    min(200, max(1, _int(request.query.get('limit'), 50))))
+    return web.json_response(dict(result, scan=scanner.get_status(), files=result['items']))
 
 
 @routes.get("/prompt_library/history/{id}")
+@guarded
 async def history(request):
-    return web.json_response({"generations": await asyncio.to_thread(db.generation_history,_int(request.match_info["id"], 0))})
-
-
-def guarded(fn):
-    @functools.wraps(fn)
-    async def wrapped(request):
-        try:
-            return await fn(request)
-        except service.JobCapacityError as exc:
-            return web.json_response({'error': str(exc)}, status=429, headers={'Retry-After': '30'})
-        except KeyError:
-            return _error('Not found',404)
-        except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
-            return _error(str(exc),400)
-    return wrapped
+    result = await asyncio.to_thread(db.paged_report, max(0, _int(request.query.get('offset'), 0)),
+                                    min(200, max(1, _int(request.query.get('limit'), 50))),
+                                    _int(request.match_info['id'], 0))
+    return web.json_response(dict(result, generations=result['items']))
 
 
 @routes.get('/prompt_library/settings')
@@ -234,7 +257,7 @@ async def preview(request):
 @guarded
 async def export(request):
     selection = await _body(request)
-    jid = await asyncio.to_thread(service.submit, 'export',lambda jid: archives.export_archive(service.job_file(jid,'.zip'),selection))
+    jid = await asyncio.to_thread(service.submit_operation, 'export', {'selection': selection})
     return web.json_response({'job':jid})
 
 
@@ -250,17 +273,15 @@ async def import_preview(request):
     try:
         output = await asyncio.to_thread(open, path, 'wb')
         async for chunk in request.content.iter_chunked(1024*1024):
+            if service._closing:
+                raise service.JobCapacityError('Prompt Library is shutting down')
             size += len(chunk)
             if size > limit:
                 raise ValueError('Archive exceeds upload limit')
             await asyncio.to_thread(output.write, chunk)
         await asyncio.to_thread(output.close)
         output = None
-        def inspect(jid):
-            report = archives.preview_import(path)
-            report['upload'] = token
-            return service.compact_report(report, service.job_file(jid, '.json'))
-        await asyncio.to_thread(service.submit, 'import_preview', inspect, jid=jid)
+        await asyncio.to_thread(service.submit_operation, 'import_preview', {'path': str(path), 'upload': token}, jid=jid)
         return web.json_response({'job':jid})
     except BaseException:
         if output:
@@ -277,10 +298,7 @@ async def import_commit(request):
     if preview['kind']!='import_preview' or preview['state']!='complete':
         raise ValueError('Preview this archive before importing it')
     path = await asyncio.to_thread(service.job_file, preview['result']['upload'], '.upload')
-    def commit(jid):
-        report = archives.import_archive(path, service.job_file(jid, '.json'))
-        return service.report_summary(report)
-    return web.json_response({'job':await asyncio.to_thread(service.submit, 'import', commit, dependencies=[preview['id']])})
+    return web.json_response({'job':await asyncio.to_thread(service.submit_operation, 'import', {'path': str(path)}, dependencies=[preview['id']])})
 
 
 @routes.get('/prompt_library/jobs/{id}')
@@ -312,7 +330,7 @@ async def backups(request):
 @routes.post('/prompt_library/backups')
 @guarded
 async def backup(request):
-    return web.json_response({'job':await asyncio.to_thread(service.submit, 'backup', lambda jid:archives.create_backup())})
+    return web.json_response({'job':await asyncio.to_thread(service.submit_operation, 'backup', {})})
 
 
 @routes.get('/prompt_library/backups/{id}/download')
@@ -328,4 +346,4 @@ async def restore(request):
     if (await _body(request)).get('confirm') is not True:
         raise ValueError('Confirm replacement of the library before restoring')
     bid = request.match_info['id']
-    return web.json_response({'job':await asyncio.to_thread(service.submit, 'restore', lambda jid:archives.restore_backup(bid))})
+    return web.json_response({'job':await asyncio.to_thread(service.submit_operation, 'restore', {'id': bid})})

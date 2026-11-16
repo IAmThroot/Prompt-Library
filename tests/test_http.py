@@ -56,6 +56,36 @@ class HTTPTests(unittest.TestCase):
                 worker.join(2)
         self.run_async(exercise())
 
+    def test_real_json_errors_and_paginated_reports(self):
+        async def exercise():
+            from aiohttp import web
+            from aiohttp.test_utils import TestClient, TestServer
+            app = web.Application()
+            app.router.add_post('/save', adapters.routes.save)
+            app.router.add_post('/export', adapters.routes.export)
+            app.router.add_get('/report', adapters.routes.report)
+            with db.db() as conn:
+                for number in range(3):
+                    db.record_file(conn, f'{number}.png', None, 'image', 1, 100)
+            with patch.object(adapters.routes, 'web', web):
+                async with TestClient(TestServer(app)) as client:
+                    for path in ('/save', '/export'):
+                        for body in ('{bad', '[]', 'null', '"text"'):
+                            response = await client.post(path, data=body, headers={'Content-Type': 'application/json'})
+                            self.assertEqual(response.status, 400)
+                            self.assertIn('error', await response.json())
+                    response = await client.get('/report?offset=1&limit=1')
+                    data = await response.json()
+                    self.assertEqual(data['total'], 3)
+                    self.assertEqual(len(data['items']), 1)
+                    self.assertEqual(data['items'][0]['path'], '1.png')
+                    self.assertEqual(data['files'], data['items'])
+                    with patch.object(db, '_blocked_for_recovery', True):
+                        response = await client.get('/report')
+                        self.assertEqual(response.status, 503)
+                        self.assertIn('recovery', (await response.json())['error'])
+        self.run_async(exercise())
+
     def test_real_bulk_validation_and_queue_response(self):
         async def exercise():
             from aiohttp import web

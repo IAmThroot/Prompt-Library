@@ -156,6 +156,12 @@ class ExtractionTests(unittest.TestCase):
 
 class StorageTests(unittest.TestCase):
     def setUp(self):
+        extract.media_process.resume()
+        scanner._cancel.clear()
+        from test_features import service
+        service.job_process.resume()
+        service._closing = False
+        service._job_cancel.clear()
         self.temp=tempfile.TemporaryDirectory(); self.base=Path(self.temp.name)
         self.output=self.base/'output';self.output.mkdir()
         folders.get_output_directory=lambda:str(self.output)
@@ -163,6 +169,10 @@ class StorageTests(unittest.TestCase):
         db.init()
 
     def tearDown(self):
+        from test_features import service
+        service.stop()
+        scanner._stopping = False
+        service._jobs.clear()
         self.temp.cleanup()
 
     def save(self,text='main',**kwargs):

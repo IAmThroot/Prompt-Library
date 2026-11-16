@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Share scan polling across active panels, release hidden sidebar resources, and close dialogs whose target node or graph is no longer active.
+- Make sidebar, legacy-button, and node-widget registration idempotent; separate job dialogs and styles into frontend modules.
+- Isolate production archive jobs in killable processes and share a ten-second deadline across extension shutdown waits. Persist restore recovery before changing the live library.
+- Move scan snapshots, pending work, and observed paths into temporary SQLite storage to bound Python record retention.
+- Reopen import previews from Recent jobs with the same review UI as a new upload; add previous-page controls to bounded lists.
+
+- Isolate image metadata, thumbnail decoding, and PyAV operations in child processes and track FFmpeg/ffprobe processes with deadlines, output limits, and shutdown cancellation.
+- Reuse a single decoded image for new prompt and generation previews without overwriting valid previews.
+- Mark and lock archive staging directories so startup can safely reclaim abandoned staging files.
+
 - Refresh expanded generation galleries and workflow lists when library data reloads, while preserving loaded gallery pages during selection-only rerenders.
 - Continue scanning remaining files when a source disappears or becomes inaccessible during thumbnail processing, recording a per-file diagnostic.
 - Apply the hidden capture setting to hidden filenames as well as hidden directories. Previously indexed records remain saved.
@@ -23,8 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Tests
 
+- Add production worker round-trip, forced worker termination, restore-crash recovery, incremental JSON compatibility, and archive memory-bound regressions.
+- Run the real aiohttp integration tests, including malformed JSON and paginated report checks, using temporary test dependencies.
+- Exercise the real frontend/backend in a disposable browser harness for sidebar cleanup, legacy dialogs, repeated closure, and keyboard focus.
+
 - Add regressions for gallery invalidation, job observation cancellation, disappearing preview sources, hidden filenames, and selection endpoint validation.
-- Automated checks passed: 91 Python tests and seven frontend tests; two additional HTTP integration tests were skipped because aiohttp was unavailable. Live ComfyUI checks were confirmed by the maintainer.
+- Current regression run: 117 Python tests passed with aiohttp available and no skips; frontend tests, JavaScript syntax, and diff checks passed. Full ComfyUI integration remains a separate maintainer check.
 
 ## [1.1.0] - 2026-11-03
 

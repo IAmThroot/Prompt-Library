@@ -202,3 +202,69 @@ node --experimental-vm-modules --test tests/test_frontend.mjs
 node --input-type=module --check < web/lifecycle.js
 ```
 See [CHANGELOG.md](CHANGELOG.md) for implemented changes.
+
+### Decoder and scratch-file lifecycle
+
+Image metadata, image thumbnails, PyAV metadata, and video-frame decoding run in
+isolated Python processes. FFmpeg and ffprobe use the same tracked process runner.
+Each attempt has a 30-second deadline and a 64 MiB output limit. Shutdown stops media
+processes and closes job admission before aiohttp drains in-flight requests.
+
+Production archive jobs use a fixed JSON protocol in isolated worker processes; they
+never import the ComfyUI server or load models. The parent serializes library writes
+while a child operates. Shutdown shares a 10-second deadline across worker and scan
+waits, cancels queued jobs, and kills archive workers still running near that deadline.
+Supervisors are daemon threads and cannot keep Python alive after shutdown. This bounds
+the extension's own waits; operating-system stalls and ComfyUI's other extensions are
+outside that deadline.
+
+Before a restore changes the live database or previews, it writes an atomic recovery
+journal referencing its safety backup and backup catalogue. If the process is killed,
+the next startup restores that snapshot and previews before accepting library access.
+The library stays unavailable if recovery fails, and the journal remains for retry.
+Interrupted jobs are marked failed and never automatically replayed. Startup also
+removes orphan previews from imports interrupted before their database commit.
+
+Prompt and generation previews created together share one decode. Existing valid
+previews are preserved. New archive scratch directories carry ownership locks; startup
+removes abandoned marked directories while preserving active and unmarked directories.
+Older unmarked temporary directories are not automatically deleted.
+
+### Panel and scan resource lifecycle
+
+Visible panels and manual scan progress share one status request stream. Closing the
+last observer aborts that request and stops its timer. Hidden sidebar panels release
+loaded rows, galleries, and requests within one second, retaining filters and selection
+IDs for reopening. Removing a target node or switching its graph closes its library
+dialog. Both modern sidebar and legacy floating-button registration are idempotent.
+Prompt and generation windows are bounded, with previous-page controls for revisiting
+older rows. Job dialogs and styles are maintained in separate frontend modules.
+
+The scanner uses a temporary SQLite snapshot and work queue for known files, assets,
+observed paths, directory identities, and pending work. These structures no longer
+accumulate Python records for the whole output library. In a synthetic 5,000/50,000-file
+index exercise, traced peak Python allocations were about 22 KiB for both sizes. This
+measurement covers the scan-index component, not native SQLite memory, image decoding,
+or whole-process memory. Browser lifecycle regressions use a mocked DOM; live browser
+heap checks were also run in the disposable browser harness described below. Full
+ComfyUI workflow integration and native Windows testing still require those installations.
+
+### Archive memory and browser verification
+
+Portable manifest arrays are parsed one record at a time into temporary SQLite storage.
+Export payloads, selected IDs, imported-ID maps, validation identifiers, and conflict
+reports also spill to disk. The portable ZIP format and its size limits are unchanged.
+Python memory still scales with a single record and compact preview/ZIP member indexes.
+A synthetic manifest test measured about 286 KiB peak traced Python allocations for
+both 1,000 records (1 MiB JSON) and 8,000 records (8 MiB JSON); native SQLite memory is
+not included in that measurement.
+
+`python tools/browser_smoke.py` starts a disposable browser harness at
+`http://127.0.0.1:8189/` with the real frontend and backend and a small simulated
+ComfyUI host. Use `/?legacy=1` for the floating-button path. It requires Pillow and
+aiohttp, creates no production records, and removes its temporary library on exit.
+The browser check exercised 40 modal open/close cycles, sidebar suspension, legacy
+opening, focus trapping, and nested Escape/focus restoration. In the final 30-cycle
+run, sampled browser heap decreased from 7.9 MB to 6.9 MB and each closed state had
+zero panels/dialogs. These samples are a smoke check, not a complete heap-snapshot
+leak analysis or a test of a full ComfyUI installation.

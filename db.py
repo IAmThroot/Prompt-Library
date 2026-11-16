@@ -5,13 +5,12 @@ import json
 import os
 import sqlite3
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
 from contextlib import contextmanager, closing
 from collections import OrderedDict
-from . import validation
+from . import validation, media_process, cancellation
 
 import folder_paths
 
@@ -48,6 +47,12 @@ CREATE INDEX IF NOT EXISTS idx_files_prompt ON files(prompt_id);
 
 _lock = threading.RLock()
 _db_path = None
+_blocked_for_recovery = False
+
+
+class RecoveryRequired(RuntimeError):
+    """Library access is gated until an interrupted restore has recovered."""
+
 
 
 def data_dir():
@@ -67,6 +72,8 @@ def output_root():
 def init():
     global _db_path
     _db_path = os.path.join(data_dir(), "library.db")
+    from . import restore_recovery
+    restore_recovery.recover()
     # SQLite's backup API includes committed WAL data. Back up before schema changes.
     with _lock:
         conn = sqlite3.connect(_db_path)
@@ -108,15 +115,29 @@ def init():
         library.migrate(conn)
 
 
+def _cancel_query():
+    try:
+        cancellation.checkpoint()
+        return 0
+    except cancellation.Cancelled:
+        return 1
+
+
 @contextmanager
 def db():
+    cancellation.checkpoint()
     with _lock:
+        cancellation.checkpoint()
+        if _blocked_for_recovery:
+            raise RecoveryRequired('Interrupted restore requires recovery before library access; restart ComfyUI')
         conn = sqlite3.connect(_db_path, timeout=30)
         conn.row_factory = sqlite3.Row
+        conn.set_progress_handler(lambda: _cancel_query(), 10000)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         try:
             yield conn
+            cancellation.checkpoint()
             conn.commit()
         except Exception:
             conn.rollback()
@@ -291,6 +312,35 @@ def scan_report(root=None):
             (root or output_root(),))]
 
 
+def paged_report(offset=0, limit=50, pid=None):
+    with db() as conn:
+        table, clause, args = ('files', 'root=?', (output_root(),)) if pid is None else ('generations', 'prompt_id=?', (pid,))
+        order = 'path' if pid is None else 'created_at DESC,id DESC'
+        total = conn.execute(f'SELECT COUNT(*) FROM {table} WHERE {clause}', args).fetchone()[0]
+        items = [dict(r) for r in conn.execute(f'SELECT * FROM {table} WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?', (*args, limit, offset))]
+        if pid is not None:
+            for item in items:
+                item['snapshot'] = json.loads(item['snapshot'])
+        return {'total': total, 'items': items}
+
+
+def cleanup_orphan_previews():
+    """Reclaim previews from an import killed before its transaction committed."""
+    from pathlib import Path
+    with db() as conn:
+        for folder, table in (('thumbs', 'prompts'), ('previews', 'assets')):
+            for path in (Path(data_dir())/folder).glob('*.jpg'):
+                identifier = path.stem
+                if folder == 'thumbs':
+                    if not identifier.isdecimal():
+                        continue
+                elif len(identifier) != 32 or any(c not in '0123456789abcdef' for c in identifier):
+                    continue
+                if not conn.execute(f'SELECT 1 FROM {table} WHERE id=?', (identifier,)).fetchone():
+                    path.unlink(missing_ok=True)
+                    invalidate_thumbs(path)
+
+
 def thumb_path(pid):
     return os.path.join(data_dir(), "thumbs", f"{int(pid)}.jpg")
 
@@ -340,27 +390,20 @@ def _video_frame(src):
     """Decode one frame, trying PyAV first and FFmpeg when unavailable/unsupported."""
     errors = []
     try:
-        import av
-        with av.open(src) as container:
-            for frame in container.decode(video=0):
-                scale = min(256 / frame.width, 256 / frame.height, 1)
-                return frame.reformat(width=max(1, round(frame.width * scale)),
-                                      height=max(1, round(frame.height * scale)), format="rgb24").to_image()
-        errors.append("No video frames found")
+        from PIL import Image
+        with Image.open(io.BytesIO(media_process.pyav('frame', src))) as image:
+            return image.copy()
     except Exception as exc:
         errors.append(str(exc))
     if shutil.which("ffmpeg"):
         try:
             from PIL import Image
-            result = subprocess.run([
+            result = media_process.run([
                 "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", os.path.abspath(src),
                 "-map", "0:v:0", "-frames:v", "1", "-vf",
                 "scale=256:256:force_original_aspect_ratio=decrease", "-threads", "1",
-                "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"],
-                capture_output=True, timeout=30)
-            if result.returncode or not result.stdout:
-                raise RuntimeError(result.stderr.decode("utf-8", "replace")[:1000] or "No video frame decoded")
-            with Image.open(io.BytesIO(result.stdout)) as image:
+                "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"])
+            with Image.open(io.BytesIO(result)) as image:
                 return image.copy()
         except Exception as exc:
             errors.append(str(exc))
@@ -369,27 +412,32 @@ def _video_frame(src):
     raise RuntimeError("; ".join(errors))
 
 
-def ensure_thumb(pid, src, mtype="image", destination=None):
+def ensure_thumb(pid, src, mtype="image", destination=None, extra_destinations=()):
     """Retain a preview independently of the source; return a diagnostic on failure."""
-    dst = destination or thumb_path(pid)
-    if valid_thumb(dst):
+    destinations = [path for path in dict.fromkeys([destination or thumb_path(pid), *extra_destinations]) if not valid_thumb(path)]
+    if not destinations:
         return None
     temporary = None
     try:
-        from PIL import Image, ImageOps
+        from PIL import Image
         if mtype == "video":
             image = _video_frame(src)
         else:
-            with Image.open(src) as source:
-                image = ImageOps.exif_transpose(source).copy()
+            with Image.open(io.BytesIO(media_process.pyav('image_frame', src))) as decoded:
+                image = decoded.copy()
         try:
             image.thumbnail((256, 256))
-            with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst), suffix=".jpg", delete=False) as output:
-                temporary = output.name
-            image.convert("RGB").save(temporary, "JPEG", quality=80)
-            # Only publish complete images, so concurrent requests cannot see a partial JPEG.
-            os.replace(temporary, dst)
-            invalidate_thumbs(dst)
+            encoded = io.BytesIO()
+            with image.convert('RGB') as rgb:
+                rgb.save(encoded, 'JPEG', quality=80)
+            content = encoded.getvalue()
+            for dst in destinations:
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(dst), suffix='.jpg', delete=False) as output:
+                    temporary = output.name
+                    output.write(content)
+                os.replace(temporary, dst)
+                temporary = None
+                invalidate_thumbs(dst)
         finally:
             image.close()
         return None
@@ -447,10 +495,15 @@ def prompt_filter(search="", flt="all", collection=None):
     return " AND ".join(where), args
 
 
-def matching_ids(search="", flt="all", collection=None):
+def iter_matching_ids(search="", flt="all", collection=None):
     clause, args = prompt_filter(search, flt, collection)
     with db() as conn:
-        return [r[0] for r in conn.execute(f"SELECT p.id FROM prompts p WHERE {clause} ORDER BY p.id", args)]
+        for row in conn.execute(f"SELECT p.id FROM prompts p WHERE {clause} ORDER BY p.id", args):
+            yield row[0]
+
+
+def matching_ids(search="", flt="all", collection=None):
+    return list(iter_matching_ids(search, flt, collection))
 
 
 def list_prompts(search="", flt="all", sort="latest", offset=0, limit=50, collection=None):

@@ -6,7 +6,7 @@ from collections import OrderedDict
 
 import folder_paths
 
-from . import db, extract, library, service
+from . import db, extract, library, service, staging, scan_index, cancellation
 
 _state = threading.RLock()
 _pending = False
@@ -15,6 +15,7 @@ _options = {"include_hidden": False, "follow_symlinks": False}
 _retry_timer = None
 _worker = None
 _stopping = False
+_cancel = threading.Event()
 _preview_failures = OrderedDict()
 status = {"running": False, "done": 0, "total": 0, "added": 0, "error": None,
           "finished": None, "queued": False, "counts": {}, "issues": []}
@@ -30,6 +31,8 @@ def start_scan(force=False, include_hidden=None, follow_symlinks=None, backgroun
     global _pending, _pending_force, _retry_timer, _worker
     with _state:
         if _stopping:
+            return False
+        if _worker and _worker.is_alive() and not status['running']:
             return False
         for key, value in (("include_hidden", include_hidden), ("follow_symlinks", follow_symlinks)):
             if value is not None:
@@ -55,9 +58,10 @@ def _run(force):
     while True:
         delay = None
         try:
-            with service.maintenance:
+            with cancellation.scope(_cancel), service.maintenance:
                 if _stopping:
-                    break
+                    status.update(running=False, queued=False)
+                    return
                 delay = _scan(force, **dict(_options))
         except Exception as exc:
             status["error"] = str(exc)
@@ -78,20 +82,27 @@ def _run(force):
 
 def _scan(force, include_hidden=False, follow_symlinks=False):
     root = os.path.realpath(folder_paths.get_output_directory())
+    with staging.directory(db.data_dir()) as temporary:
+        with db._lock:
+            index = scan_index.ScanIndex(temporary, db._db_path, root, lambda: _stopping)
+        try:
+            return _scan_indexed(index, force, include_hidden, follow_symlinks)
+        finally:
+            index.close()
+
+
+def _scan_indexed(index, force, include_hidden=False, follow_symlinks=False):
+    root = os.path.realpath(folder_paths.get_output_directory())
     if not os.path.isdir(root):
         raise RuntimeError(f"Output folder not found: {root}")
     preferences = library.settings()
     preferences.update(include_hidden=include_hidden, follow_symlinks=follow_symlinks)
-    known = db.known_files(root)
-    asset_rows = {}
-    with db.db() as conn:
-        for row in conn.execute('SELECT id,path,mtime,size FROM assets WHERE root=? AND trusted=1', (root,)):
-            asset_rows.setdefault(row['path'], []).append(dict(row))
-    seen, todo, issues, counts = [], [], [], {}
-    deferred = []
-    inaccessible = []
-    visited = set()
-    excluded_prefixes = []
+    issues, counts = [], {}
+    retry_delay = None
+    inaccessible = False
+    def defer(delay):
+        nonlocal retry_delay
+        retry_delay = delay if retry_delay is None else min(retry_delay, delay)
     def count(key):
         counts[key] = counts.get(key, 0) + 1
     def issue(path, reason):
@@ -113,15 +124,14 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
         if failed and not force and failed['retry_at'] > time.time():
             count('thumbnail_retry_wait')
             return
-        diagnostic = db.ensure_thumb(pid, full, mtype)
         if refresh:
             with db.db() as conn:
-                asset_rows[rel] = [dict(row) for row in conn.execute(
-                    'SELECT id,path,mtime,size FROM assets WHERE root=? AND path=? AND trusted=1', (root, rel))]
-        for row in asset_rows.get(rel, []):
-            if (row['mtime'], row['size']) == (stat.st_mtime, stat.st_size):
-                asset_error = db.ensure_thumb(pid, full, mtype, library.asset_thumb(row['id']))
-                diagnostic = diagnostic or asset_error
+                rows = conn.execute('SELECT id,mtime,size FROM assets WHERE root=? AND path=? AND trusted=1', (root, rel)).fetchall()
+        else:
+            rows = index.assets(rel)
+        destinations = [library.asset_thumb(row['id']) for row in rows
+                        if (row['mtime'], row['size']) == (stat.st_mtime, stat.st_size)]
+        diagnostic = db.ensure_thumb(pid, full, mtype, extra_destinations=destinations)
         if diagnostic:
             attempts = (failed['attempts'] if failed else 0) + 1
             _preview_failures[key] = {'attempts': attempts, 'retry_at': time.time() + min(3600, 5 * 2**min(attempts-1, 10))}
@@ -133,7 +143,8 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
         else:
             _preview_failures.pop(key, None)
     def walk_error(error):
-        inaccessible.append(str(error))
+        nonlocal inaccessible
+        inaccessible = True
         issue(str(error.filename), str(error))
     status.update(root=root, done=0, total=0, added=0, error=None, counts=counts, issues=issues)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_symlinks, onerror=walk_error):
@@ -142,11 +153,10 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
         try:
             stat = os.stat(dirpath)
             identity = (stat.st_dev, stat.st_ino)
-            if identity in visited:
-                excluded_prefixes.append(os.path.relpath(dirpath, root).replace(os.sep, "/") + "/")
+            if not index.visit(*identity):
+                index.exclude(os.path.relpath(dirpath, root).replace(os.sep, "/") + "/")
                 dirnames[:] = []
                 continue
-            visited.add(identity)
         except OSError as exc:
             walk_error(exc)
             continue
@@ -156,15 +166,18 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
             path = os.path.join(dirpath, name)
             if name == "__pycache__" or (name.startswith(".") and not include_hidden):
                 count("excluded_folders")
-                excluded_prefixes.append(os.path.relpath(path, root).replace(os.sep, "/") + "/")
+                index.exclude(os.path.relpath(path, root).replace(os.sep, "/") + "/")
             elif not library.permitted_path(root, path, preferences):
                 count("excluded_symlinks")
-                excluded_prefixes.append(os.path.relpath(path, root).replace(os.sep, "/") + "/")
+                index.exclude(os.path.relpath(path, root).replace(os.sep, "/") + "/")
             else:
                 kept.append(name)
         dirnames[:] = kept
         for name in filenames:
+            if _stopping:
+                return None
             if name.startswith('.') and not include_hidden:
+                index.see(os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, '/'))
                 count('excluded_files')
                 continue
             mtype = extract.media_type(name)
@@ -174,11 +187,11 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
             count("discovered")
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
-            seen.append(rel)
+            index.see(rel)
             if not library.permitted_path(root, full, preferences):
                 count('excluded_symlinks')
                 continue
-            old = known.get(rel)
+            old = index.get(rel)
             try:
                 st = os.stat(full)
             except OSError as exc:
@@ -186,9 +199,8 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
                 with db.db() as conn:
                     db.record_file(conn, rel, None, mtype, 0, 0, root, state="failed", error=str(exc))
                 if not old or old["attempts"] < 3:
-                    deferred.append(5)
+                    defer(5)
                 continue
-            old = known.get(rel)
             same = old and old["mtime"] == st.st_mtime and old["size"] == st.st_size
             if not force and same and old["extractor"] == extract.EXTRACTOR_VERSION:
                 if old["status"] not in ("failed", "deferred"):
@@ -198,22 +210,24 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
                     continue
                 if old["retry_at"] > time.time():
                     if old["attempts"] < 4:
-                        deferred.append(old["retry_at"] - time.time())
+                        defer(old["retry_at"] - time.time())
                     count("retry_wait")
                     continue
             if time.time() - st.st_mtime < 2:
-                deferred.append(2.5)
+                defer(2.5)
                 count("deferred")
                 with db.db() as conn:
                     db.record_file(conn, rel, None, mtype, st.st_mtime, st.st_size,
                                    root, state="deferred", error="Waiting for file to finish writing")
                 continue
-            todo.append((rel, full, mtype, st.st_mtime, st.st_size))
-    status["total"] = len(todo)
-    for rel, full, mtype, mtime, size in sorted(todo, key=lambda t: t[3]):
+            index.enqueue((rel, full, mtype, st.st_mtime, st.st_size))
+    status["total"] = index.count()
+    for rel, full, mtype, mtime, size in index.work():
         if _stopping:
             return None
         meta, mtype, error = extract.read_media(full, mtype)
+        if _stopping:
+            return None
         result = None
         try:
             if not error:
@@ -227,54 +241,69 @@ def _scan(force, include_hidden=False, follow_symlinks=False):
         generation_metadata = any(k.lower() in {"prompt", "workflow", "parameters", "comment", "description", "usercomment", "h3_plan", "h3_manifest"} for k in meta)
         state = "failed" if error else "imported" if result else "unsupported_metadata" if generation_metadata else "no_metadata"
         pid = None
-        old = known.get(rel)
-        with db.db() as conn:
-            editor, api_graph = library.metadata_workflows(meta) if not error else (None,None)
-            wid = library.store_workflow(conn,editor,api_graph)
-            previous = conn.execute("SELECT deleted FROM prompts WHERE id=?", (old["prompt_id"],)).fetchone() if old else None
-            if result and previous and previous["deleted"] and (old["mtime"], old["size"]) == (mtime, size):
-                # Respect a source-associated removal even if the new extractor changes its text.
-                pid = old["prompt_id"]
-                state = "hidden"
-            elif result:
-                pid, created = db.upsert_prompt(conn, result, explicit=False, seen_ts=mtime)
-                status["added"] += int(created)
-                hidden = conn.execute("SELECT deleted FROM prompts WHERE id=?", (pid,)).fetchone()[0]
-                if hidden:
+        old = index.get(rel)
+        added_before = status['added']
+        try:
+            with db.db() as conn:
+                editor, api_graph = library.metadata_workflows(meta) if not error else (None,None)
+                wid = library.store_workflow(conn,editor,api_graph)
+                previous = conn.execute("SELECT deleted FROM prompts WHERE id=?", (old["prompt_id"],)).fetchone() if old else None
+                if result and previous and previous["deleted"] and (old["mtime"], old["size"]) == (mtime, size):
+                    # Respect a source-associated removal even if the new extractor changes its text.
+                    pid = old["prompt_id"]
                     state = "hidden"
-                elif not created:
-                    state = "duplicate"
-                if result.get("warnings"):
-                    issue(rel, "; ".join(result["warnings"]))
-            if not pid and wid:
-                pid, created = library.workflow_entry(conn,wid)
-                status["added"] += int(created)
-                state = "workflow_only"
-            diagnostic = error or ("Metadata present but no supported prompt was resolved" if state == "unsupported_metadata" else
-                                   "No generation metadata found" if state == "no_metadata" else None)
-            db.record_file(conn, rel, pid, mtype, mtime, size, root, state=state, error=diagnostic, result=result, workflow_id=wid)
-        preview(pid, full, rel, mtype, refresh=True)
+                elif result:
+                    pid, created = db.upsert_prompt(conn, result, explicit=False, seen_ts=mtime)
+                    status["added"] += int(created)
+                    hidden = conn.execute("SELECT deleted FROM prompts WHERE id=?", (pid,)).fetchone()[0]
+                    if hidden:
+                        state = "hidden"
+                    elif not created:
+                        state = "duplicate"
+                    if result.get("warnings"):
+                        issue(rel, "; ".join(result["warnings"]))
+                if not pid and wid:
+                    pid, created = library.workflow_entry(conn,wid)
+                    status["added"] += int(created)
+                    state = "workflow_only"
+                diagnostic = error or ("Metadata present but no supported prompt was resolved" if state == "unsupported_metadata" else
+                                       "No generation metadata found" if state == "no_metadata" else None)
+                db.record_file(conn, rel, pid, mtype, mtime, size, root, state=state, error=diagnostic, result=result, workflow_id=wid)
+            preview(pid, full, rel, mtype, refresh=True)
+        except Exception as exc:
+            status['added'] = added_before
+            state = 'failed'
+            diagnostic = f'{type(exc).__name__}: {exc}'
+            with db.db() as conn:
+                db.record_file(conn, rel, None, mtype, mtime, size, root,
+                               state=state, error=diagnostic)
         count(state)
         if diagnostic:
             issue(rel, diagnostic)
         if state == "failed" and (not old or old["attempts"] < 3):
-            deferred.append(5 * 2 ** min(old["attempts"] if old else 0, 3))
+            defer(5 * 2 ** min(old["attempts"] if old else 0, 3))
         status["done"] += 1
     # Excluded directories are unobserved, not deleted.
-    seen.extend(path for path in known if any(path.startswith(prefix) for prefix in excluded_prefixes))
-    db.finish_scan(seen, root, complete=not inaccessible)
+    if _stopping:
+        return None
+    db.finish_scan(index.observed(), root, complete=not inaccessible)
     if inaccessible:
         status["error"] = "Some folders could not be read; see scan report"
-    return min(deferred) if deferred else None
+    return retry_delay
 
 
-def stop():
+def request_stop():
     global _stopping, _pending, _pending_force
     with _state:
         _stopping = True
+        _cancel.set()
         _pending = _pending_force = False
         if _retry_timer:
             _retry_timer.cancel()
+
+
+def stop(timeout=None):
+    request_stop()
     if _worker and _worker is not threading.current_thread():
-        _worker.join()
+        _worker.join(timeout=timeout)
     status['running'] = False

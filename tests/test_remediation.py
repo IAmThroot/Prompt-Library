@@ -32,6 +32,41 @@ class RemediationTests(unittest.TestCase):
         scanner._scan(False, include_hidden=True)
         self.assertIn('.hidden.png', db.known_files())
 
+    def test_excluded_hidden_file_is_not_missing(self):
+        self.file('.hidden.png')
+        scanner._scan(False, include_hidden=True)
+        scanner._scan(False, include_hidden=False)
+        self.assertEqual(db.known_files()['.hidden.png']['missing'], 0)
+
+    def test_workflow_failure_isolated_to_file(self):
+        self.file('one.png')
+        self.file('two.png')
+        original = library.metadata_workflows
+        count = 0
+        def malformed(metadata):
+            nonlocal count
+            count += 1
+            if count == 1:
+                raise ValueError('Malformed workflow')
+            return original(metadata)
+        with patch.object(library, 'metadata_workflows', side_effect=malformed), patch.object(
+                extract, 'read_media', return_value=({'prompt': json.dumps(graph())}, 'image', None)):
+            scanner._scan(False)
+        rows = db.known_files()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sum(r['status'] == 'failed' for r in rows.values()), 1)
+        self.assertTrue(any(r['prompt_id'] for r in rows.values()))
+
+    def test_report_pages_do_not_overlap(self):
+        for name in ('one.png', 'two.png', 'three.png'):
+            self.file(name)
+        scanner._scan(False)
+        first, second = db.paged_report(0, 2), db.paged_report(2, 2)
+        self.assertEqual(first['total'], 3)
+        self.assertEqual(len(first['items']), 2)
+        self.assertEqual(len(second['items']), 1)
+        self.assertTrue({r['path'] for r in first['items']}.isdisjoint(r['path'] for r in second['items']))
+
     def test_disappearing_preview_source_does_not_abort_scan(self):
         source = self.file('first.png')
         self.file('second.png')
@@ -244,9 +279,9 @@ class RemediationTests(unittest.TestCase):
 
     def test_pyav_failure_uses_probe_and_preserves_errors(self):
         av = types.SimpleNamespace(open=lambda path: (_ for _ in ()).throw(ValueError('av failed')))
-        with patch.dict(sys.modules, {'av': av}), patch.object(extract, '_probe', return_value=({'comment': 'ok'}, [])):
+        with patch.object(extract.media_process, 'pyav', side_effect=ValueError('av failed')), patch.object(extract, '_probe', return_value=({'comment': 'ok'}, [])):
             self.assertEqual(extract._read_av('video.mp4'), {'comment': 'ok'})
-        with patch.dict(sys.modules, {'av': av}), patch.object(extract, '_probe', side_effect=ValueError('probe failed')):
+        with patch.object(extract.media_process, 'pyav', side_effect=ValueError('av failed')), patch.object(extract, '_probe', side_effect=ValueError('probe failed')):
             with self.assertRaisesRegex(RuntimeError, 'av failed.*probe failed'): extract._read_av('video.mp4')
 
     def test_unchanged_scan_batches_queries_and_reuses_decodes(self):
@@ -258,6 +293,24 @@ class RemediationTests(unittest.TestCase):
             scanner._scan(False)
         self.assertLessEqual(connects.call_count, 4)
         self.assertEqual(opens.call_count, 0)
+
+    def test_prompt_and_asset_previews_share_one_decode(self):
+        from PIL import Image
+        source = self.output/'shared.png'
+        self.image(source)
+        pid = db.save_prompt({'positive': 'shared'})[0]
+        asset_preview = self.base/'asset.jpg'
+        with patch.object(db.media_process, 'pyav', wraps=db.media_process.pyav) as decodes:
+            self.assertIsNone(db.ensure_thumb(pid, source, extra_destinations=[str(asset_preview)]))
+            self.assertEqual(decodes.call_count, 1)
+        self.assertEqual(Path(db.thumb_path(pid)).read_bytes(), asset_preview.read_bytes())
+        original = Path(db.thumb_path(pid)).read_bytes()
+        asset_preview.unlink()
+        with Image.new('RGB', (20, 20), 'red') as image:
+            image.save(source)
+        self.assertIsNone(db.ensure_thumb(pid, source, extra_destinations=[str(asset_preview)]))
+        self.assertEqual(Path(db.thumb_path(pid)).read_bytes(), original)
+        self.assertNotEqual(asset_preview.read_bytes(), original)
 
     def test_preview_failure_backoff_and_force(self):
         self.image(self.output/'one.png')
@@ -274,6 +327,111 @@ class RemediationTests(unittest.TestCase):
         with patch.object(archives, '_rows', side_effect=AssertionError('full table materialization')):
             archives.export_archive(self.base/'one.zip', {'ids': [one]})
         self.assertEqual(len(archives.validate(self.base/'one.zip')['prompts']), 1)
+
+    def test_restore_blocks_saves_between_safety_snapshot_and_replacement(self):
+        db.save_prompt({'positive': 'original'})
+        backup = archives.create_backup()
+        db.save_prompt({'positive': 'captured in safety backup'})
+        started, done = threading.Event(), threading.Event()
+        original = archives.create_backup
+        workers = []
+        def save():
+            started.set()
+            db.save_prompt({'positive': 'accepted concurrent edit'})
+            done.set()
+        def safety(*args, **kwargs):
+            result = original(*args, **kwargs)
+            worker = threading.Thread(target=save)
+            workers.append(worker)
+            worker.start()
+            self.assertTrue(started.wait(1))
+            self.assertFalse(done.wait(.05), 'Save escaped the restore lock')
+            return result
+        try:
+            with patch.object(archives, 'create_backup', side_effect=safety):
+                archives.restore_backup(backup['id'])
+        finally:
+            for worker in workers:
+                worker.join(2)
+        self.assertTrue(done.is_set())
+        self.assertEqual(db.list_prompts(search='accepted concurrent edit')['total'], 1)
+
+    def test_allowed_external_roots_continue_across_windows_drives(self):
+        import ntpath
+        root, linked, resolved = r'C:\outputs', r'C:\outputs\linked.png', r'D:\media\image.png'
+        paths = types.SimpleNamespace(abspath=lambda value: value,
+            realpath=lambda value: resolved if value == linked else value,
+            commonpath=ntpath.commonpath)
+        with patch.object(library.os, 'path', paths):
+            preferences = {'follow_symlinks': True, 'allowed_external_roots': [r'D:\media']}
+            self.assertTrue(library.permitted_path(root, linked, preferences))
+            preferences['allowed_external_roots'] = [r'D:\other']
+            self.assertFalse(library.permitted_path(root, linked, preferences))
+
+    def test_shutdown_cancels_active_and_queued_jobs_and_rejects_new_work(self):
+        entered = threading.Event()
+        queued_ran = threading.Event()
+        def active(jid):
+            entered.set()
+            while True:
+                service.cancellation.checkpoint()
+                time.sleep(.005)
+        first = service.submit('backup', active)
+        self.assertTrue(entered.wait(1))
+        second = service.submit('backup', lambda jid: queued_ran.set())
+        started = time.monotonic()
+        with patch.object(service, 'SHUTDOWN_GRACE', .05):
+            service.stop()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertFalse(queued_ran.is_set())
+        self.assertEqual(service.job(first)['state'], 'failed')
+        self.assertEqual(service.job(second)['state'], 'failed')
+        self.assertFalse(service._futures)
+        with self.assertRaises(service.JobCapacityError):
+            service.reserve('export')
+        library.update_settings({'capture_enabled': False, 'backup_enabled': False})
+        service.start()
+        self.assertEqual(service.job(first)['state'], 'failed')
+        self.assertFalse(queued_ran.is_set())
+
+    def test_cancelled_import_rolls_back_records_and_published_previews(self):
+        pid = db.save_prompt({'positive': 'portable'})[0]
+        from PIL import Image
+        with Image.new('RGB', (8, 8), 'blue') as image:
+            image.save(db.thumb_path(pid), 'JPEG')
+        archive = self.base/'cancel.zip'
+        archives.export_archive(archive)
+        folders.get_user_directory = lambda: str(self.base/'cancel-target')
+        db.init()
+        event = threading.Event()
+        def cancel_report(*args):
+            event.set()
+            service.cancellation.checkpoint()
+        with service.cancellation.scope(event), patch.object(service, 'compact_report', side_effect=cancel_report):
+            with self.assertRaises(service.cancellation.Cancelled):
+                archives.import_archive(archive, self.base/'report.json')
+        self.assertEqual(db.list_prompts()['total'], 0)
+        self.assertEqual(list(Path(db.data_dir(), 'thumbs').glob('*.jpg')), [])
+        self.assertFalse((self.base/'report.json').exists())
+
+    def test_cancelled_restore_finishes_rollback(self):
+        db.save_prompt({'positive': 'before'})
+        backup = archives.create_backup()
+        db.save_prompt({'positive': 'keep this edit'})
+        event = threading.Event()
+        original = archives.backup_database
+        replacements = []
+        def cancel_after_replacement(source, target):
+            original(source, target)
+            if target.execute('PRAGMA database_list').fetchone()[2] == db._db_path:
+                replacements.append(True)
+                event.set()
+        with service.cancellation.scope(event), patch.object(archives, 'backup_database', side_effect=cancel_after_replacement):
+            with self.assertRaises(service.cancellation.Cancelled):
+                archives.restore_backup(backup['id'])
+        self.assertEqual(len(replacements), 2)
+        self.assertEqual(db.list_prompts()['total'], 2)
+        self.assertEqual(db.list_prompts(search='keep this edit')['total'], 1)
 
     def test_job_queue_and_storage_admission(self):
         with patch.object(service, 'MAX_ACTIVE', 1):

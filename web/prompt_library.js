@@ -1,6 +1,8 @@
+import { CSS } from "./styles.js";
+import { createJobUI } from "./jobs.js";
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { latestRequest, retainedResources, releaseMedia } from "./lifecycle.js";
+import { latestRequest, retainedResources, releaseMedia, sharedPoll, surfaceRegistry } from "./lifecycle.js";
 
 const API = "/prompt_library";
 const PAGE = 50;
@@ -40,7 +42,9 @@ function h(tag, props = {}, ...kids) {
   return el;
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const { awaitJob, exportSelection, chooseImport, showImportPreview } = createJobUI({
+  call, h, btn, showOverlay, downloadLink, reloadAll, notify, api, API,
+});
 
 async function call(path, { method = "GET", body, signal } = {}) {
   const res = await api.fetchApi(`${API}${path}`, {
@@ -59,10 +63,53 @@ async function call(path, { method = "GET", body, signal } = {}) {
   return data;
 }
 
+const scanObserver = sharedPoll((signal) => call('/status', { signal }));
+const surfaces = surfaceRegistry();
+let lastFinished = null;
+function observePanel(panel) {
+  panels.add(panel);
+  const unsubscribe = scanObserver.subscribe((status) => {
+    panel.onScan(status);
+    if (!status.running && status.finished !== lastFinished) {
+      lastFinished = status.finished;
+      reloadAll();
+    }
+  }, (error) => { if (error.name !== 'AbortError') console.warn('[Prompt Library]', error); });
+  return () => { unsubscribe(); panels.delete(panel); panel.dispose(); };
+}
+function isVisible(element) {
+  return !document.hidden && (typeof element.checkVisibility === 'function'
+    ? element.checkVisibility({ visibilityProperty: true })
+    : typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
+}
+function mountSidebar(container) {
+  let panel, release, saved = {};
+  const update = () => {
+    if (isVisible(container)) {
+      if (!panel) {
+        panel = createPanel({ initial: saved });
+        container.append(panel.el);
+        release = observePanel(panel);
+        panel.reload();
+      }
+    } else if (panel) {
+      saved = panel.snapshot();
+      release(); panel.el.remove(); panel = null; release = null;
+    }
+  };
+  const dispose = surfaces.add(container, {
+    valid: () => container.isConnected,
+    update,
+    dispose: () => { if (panel) { release(); panel.el.remove(); panel = null; } saved = {}; },
+  });
+  update();
+  return dispose;
+}
+
 let toastEl, toastTimer;
 function notify(message, kind = "info") {
   if (!toastEl) {
-    toastEl = h("div", { class: "pl-toast" });
+    toastEl = h("div", { class: "pl-toast", role: "status", "aria-live": "polite" });
     document.body.append(toastEl);
   }
   toastEl.textContent = message;
@@ -175,40 +222,44 @@ function addTextNode(text, role) {
 }
 
 function fillLibraryNode(node, p) {
-  for (const role of ["positive", "negative"]) {
-    const w = node.widgets?.find((x) => x.name === role);
-    if (w) setWidgetValue(node, w, p[role] || "");
+  const activeGraph = app.canvas?.graph || app.graph;
+  if (!node.graph || (activeGraph && activeGraph !== node.graph) || node.graph.getNodeById?.(node.id) !== node) throw new Error('The target node is no longer available.');
+  const widgets = ['positive', 'negative'].map((role) => node.widgets?.find((w) => w.name === role));
+  if (widgets.some((w) => !w)) throw new Error('Both prompt fields must be available.');
+  node.graph.beforeChange?.();
+  try {
+    widgets.forEach((w, i) => {
+      w.value = p[['positive', 'negative'][i]] || '';
+      w.callback?.(w.value, app.canvas, node, app.canvas?.graph_mouse, {});
+    });
+  } finally {
+    node.graph.afterChange?.();
+    node.graph.setDirtyCanvas?.(true, true);
   }
-  notify("Prompt loaded into the node");
+  notify('Prompt loaded into the node');
 }
 
 /* ------------------------------------------------------------------ */
 /* Scanning and saving                                                 */
 /* ------------------------------------------------------------------ */
 
-let scanning = null;
-function runScan({ force = false } = {}) {
-  const body = { force };
-  if (scanning) {
-    // The backend queues a follow-up request, including force requests.
-    const current = scanning;
-    return call("/scan", { method: "POST", body }).then(() => current);
-  }
-  scanning = (async () => {
-    try {
-      await call("/scan", { method: "POST", body });
-      let st;
-      do {
-        await sleep(500);
-        st = await call("/status");
-        panels.forEach((p) => p.onScan?.(st));
-      } while (st.running);
-      return st;
-    } finally {
-      scanning = null;
-    }
-  })();
-  return scanning;
+async function runScan({ force = false, signal } = {}) {
+  await call('/scan', { method: 'POST', body: { force }, signal });
+  return new Promise((resolve, reject) => {
+    let unsubscribe;
+    const finish = (error, value) => {
+      unsubscribe?.(); signal?.removeEventListener('abort', abort);
+      error ? reject(error) : resolve(value);
+    };
+    const abort = () => finish(Object.assign(new Error('Panel closed'), { name: 'AbortError' }));
+    if (signal?.aborted) { abort(); return; }
+    signal?.addEventListener('abort', abort, { once: true });
+    unsubscribe = scanObserver.subscribe((status) => {
+      if (!status.running) finish(null, status);
+    }, (error) => finish(error));
+    // Discard any status request begun before POST /scan completed.
+    scanObserver.refresh();
+  });
 }
 
 function reloadAll() {
@@ -242,6 +293,8 @@ document.addEventListener(
 );
 
 function showOverlay(content, { className = "", onClose } = {}) {
+  const previousFocus = document.activeElement;
+  let closed = false;
   let mouseDownOnBackdrop = false;
   const overlay = h(
     "div",
@@ -252,16 +305,29 @@ function showOverlay(content, { className = "", onClose } = {}) {
         if (e.target === overlay && mouseDownOnBackdrop) close();
       },
     },
-    h("div", { class: `pl-modal ${className}` }, content)
+    h("div", { class: `pl-modal ${className}`, role: "dialog", "aria-modal": "true", "aria-label": "Prompt Library", tabindex: "-1" }, content)
   );
   const close = () => {
+    if (closed) return;
+    closed = true;
     const i = overlays.findIndex((o) => o.overlay === overlay);
     if (i >= 0) overlays.splice(i, 1);
     overlay.remove();
     onClose?.();
+    if (previousFocus?.isConnected) previousFocus.focus?.();
   };
   overlays.push({ overlay, close });
   document.body.append(overlay);
+  const modal = overlay.querySelector?.('[role="dialog"]');
+  modal?.focus?.();
+  overlay.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const fields = [...(modal?.querySelectorAll('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),a[href],[tabindex="0"]') || [])];
+    const index = fields.indexOf(document.activeElement);
+    if (!fields.length) { event.preventDefault(); modal?.focus(); }
+    else if (event.shiftKey && index <= 0) { event.preventDefault(); fields.at(-1).focus(); }
+    else if (!event.shiftKey && (index < 0 || index === fields.length - 1)) { event.preventDefault(); fields[0].focus(); }
+  });
   return close;
 }
 
@@ -274,8 +340,17 @@ function openLibrary({ targetNode = null } = {}) {
     h("strong", {}, targetNode ? "Choose a prompt for this node" : "Prompt library"),
     btn("Close", () => close(), { small: true })
   );
-  panels.add(panel);
-  close = showOverlay([header, panel.el], { className: "pl-library", onClose: () => { panel.dispose(); panels.delete(panel); } });
+  const targetGraph = targetNode?.graph;
+  const release = observePanel(panel);
+  let unregister;
+  close = showOverlay([header, panel.el], { className: "pl-library", onClose: () => { release(); unregister?.(); } });
+  unregister = surfaces.add(panel, {
+    valid: () => panel.el.isConnected && (!targetNode ||
+      (targetNode.graph === targetGraph && targetGraph?.getNodeById?.(targetNode.id) === targetNode &&
+       (app.canvas?.graph || app.graph) === targetGraph)),
+    update: () => {},
+    dispose: () => { close(); targetNode = null; },
+  });
   panel.reload();
 }
 
@@ -330,21 +405,24 @@ function openEditor(p, onSaved) {
 /* The library panel                                                   */
 /* ------------------------------------------------------------------ */
 
-function createPanel({ targetNode = null, onUse = null } = {}) {
+function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
   const lifetime = new AbortController();
   const listRequests = latestRequest(lifetime.signal);
   const galleries = retainedResources();
-  const selected = new Set();
-  let collection = "";
+  const selected = new Set(initial.selected || []);
+  let collection = initial.collection || "";
   let selectionFilter = "";
   let collectionItems = [];
   const state = { search: "", filter: "all", sort: "latest", items: [], total: 0, open: new Set(), files: {}, scanText: "" };
+  for (const key of ["search", "filter", "sort"]) if (initial[key] !== undefined) state[key] = initial[key];
   let seq = 0;
   let loading = false;
+  let nextOffset = 0;
   let searchTimer;
 
   const searchEl = h("input", { class: "pl-input", type: "search", placeholder: "Search prompts, titles and tags" });
   const sortEl = h("select", { class: "pl-input pl-sort", title: "Sort order" }, SORTS.map(([v, l]) => h("option", { value: v }, l)));
+  searchEl.value = state.search; sortEl.value = state.sort;
   const collectionEl = h("select", { class: "pl-input", "aria-label": "Collection" });
   collectionEl.addEventListener("change", () => { collection = collectionEl.value; reload(); });
   const selectionBar = h("div", { class: "pl-row" });
@@ -353,6 +431,7 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
   const bulkCollection = h("select", { class: "pl-input", "aria-label": "Target collection" });
   const bulkTags = h("input", { class: "pl-input", placeholder: "Tags, separated by commas", "aria-label": "Bulk tags" });
   const filters = () => ({ search: state.search, flt: state.filter, collection });
+  selectionFilter = JSON.stringify(filters());
   async function applyBulk() {
     if (!selected.size) return notify("Select entries first.", "warn");
     const selection = { ids: [...selected] };
@@ -422,7 +501,7 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
     footEl
   );
 
-  async function load(offset = 0) {
+  async function load(offset = 0, replace = false) {
     if (offset && loading) return;
     loading = true;
     const filterKey = JSON.stringify(filters());
@@ -434,7 +513,8 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
     try { data = await call(`/list?${qs}`, { signal: request.signal }); } finally { request.finish(); if (mine === seq) loading = false; }
     if (mine !== seq || !request.current()) return; // a newer request replaced this one
     if (!offset) galleries.dispose(); // Data refreshes must also refresh generations and workflows.
-    state.items = offset ? state.items.concat(data.items) : data.items;
+    state.items = offset && !replace ? state.items.concat(data.items).slice(-200) : data.items;
+    nextOffset = offset + data.items.length;
     state.total = data.total;
     render();
   }
@@ -449,7 +529,7 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
   async function doScan(force) {
     scanBtn.disabled = true;
     try {
-      const st = await runScan({ force });
+      const st = await runScan({ force, signal: lifetime.signal });
       if (st.error) notify(`Scan failed: ${st.error}`, "error");
       else notify(`${st.added || 0} new prompts. ${st.counts?.failed || 0} failed; ${st.counts?.deferred || 0} waiting. See Scan report.`);
       reloadAll();
@@ -460,6 +540,9 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
 
   function render() {
     if (lifetime.signal.aborted) return;
+    const visibleIds = new Set(state.items.map((item) => item.id));
+    for (const id of state.open) if (!visibleIds.has(id)) state.open.delete(id);
+    for (const id of Object.keys(state.files)) if (!state.open.has(Number(id))) delete state.files[id];
     galleries.prune(state.items.filter((item) => state.open.has(item.id)).map((item) => item.id));
     renderSelection();
     chipsEl.replaceChildren(
@@ -496,12 +579,14 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
   }
 
   function renderFoot() {
-    footEl.replaceChildren(
+    footEl.replaceChildren(...[
       h("span", { class: "pl-dim" }, state.scanText || `${state.total} prompt${state.total === 1 ? "" : "s"}`),
-      state.items.length < state.total && !state.scanText
-        ? btn("Load more", () => load(state.items.length), { small: true })
+      nextOffset > state.items.length && !state.scanText
+        ? btn('Previous page', () => load(Math.max(0, nextOffset - state.items.length - PAGE), true), { small: true }) : null,
+      nextOffset < state.total && !state.scanText
+        ? btn("Load more", () => load(nextOffset), { small: true })
         : null
-    );
+    ].filter(Boolean));
   }
 
   function block(label, text, role) {
@@ -550,6 +635,7 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
     call(`/files/${p.id}`, { signal: lifetime.signal })
       .then((d) => {
         if (lifetime.signal.aborted) return;
+        if (!state.open.has(p.id)) return;
         state.files[p.id] = d.files;
         draw(d.files);
       })
@@ -705,8 +791,11 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
   return {
     el,
     reload,
+    snapshot: () => ({ search: state.search, filter: state.filter, sort: state.sort, collection, selected: [...selected] }),
     dispose() {
       lifetime.abort(); listRequests.dispose(); galleries.dispose(); clearTimeout(searchTimer);
+      state.items = []; state.files = {}; state.open.clear(); selected.clear(); collectionItems = [];
+      listEl.replaceChildren(); targetNode = null; onUse = null;
     },
     onScan(st) {
       state.scanText = st.running ? `Scanning ${st.done} of ${st.total} new or changed files...` : "";
@@ -716,86 +805,28 @@ function createPanel({ targetNode = null, onUse = null } = {}) {
 }
 
 async function showScanReport() {
-  const { scan, files } = await call("/report");
-  let close;
-  const counts = Object.entries(scan.counts || {}).map(([name, count]) => `${name.replaceAll("_", " ")}: ${count}`).join(" · ");
-  close = showOverlay(h("div", { class: "pl-editor" },
-    h("strong", {}, "Output scan report"), h("div", { class: "pl-pre" }, scan.root || "No scan yet"),
-    h("div", {}, counts),
-    scan.error ? h("div", { class: "pl-notes" }, scan.error) : null,
-    h("div", { class: "pl-dim" }, "Files without recoverable metadata stay listed here. Deferred and temporary read failures are retried automatically."),
-    ...(scan.issues || []).map((issue) => h("div", { class: "pl-pre" }, `${issue.path}: ${issue.reason}`)),
-    h("details", {}, h("summary", {}, `All ${files.length} media files`),
-      ...files.map((file) => h("div", { class: "pl-pre" }, `${file.path}: ${file.status}${file.missing ? " (missing)" : ""}${file.error ? " — " + file.error : ""}`))),
-    btn("Close", () => close())), { className: "pl-narrow" });
+  const controller = new AbortController();
+  const rows = h('div', { class: 'pl-editor' });
+  let offset = 0;
+  const more = btn('Load more', load);
+  const close = showOverlay(h('div', { class: 'pl-editor' }, h('strong', {}, 'Output scan report'), rows, more,
+    btn('Close', () => close())), { className: 'pl-narrow', onClose: () => controller.abort() });
+  async function load() {
+    more.disabled = true;
+    try {
+      const data = await call(`/report?offset=${offset}&limit=50`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      rows.replaceChildren(...data.items.map((file) => h('div', { class: 'pl-pre' },
+        `${file.path}: ${file.status}${file.missing ? ' (missing)' : ''}${file.error ? ' — ' + file.error : ''}`)));
+      offset += data.items.length;
+      more.hidden = offset >= data.total;
+    } finally { more.disabled = false; }
+  }
+  await load();
 }
 
 function downloadLink(path, label) {
   return h("a", { class: "pl-btn small", href: api.apiURL(`${API}${path}`), download: "" }, label);
-}
-
-async function awaitJob(id, label) {
-  const controller = new AbortController();
-  const status = h("div", { class: "pl-pre", role: "status", "aria-live": "polite" }, "Queued…");
-  let close;
-  close = showOverlay(h("div", { class: "pl-editor" }, h("strong", {}, label), status,
-    h("div", { class: "pl-dim" }, "This job continues if you close this window. Check Recent jobs in Settings and backups for its status."), btn("Close", () => close())),
-    { className: "pl-narrow", onClose: () => controller.abort() });
-  try {
-    while (!controller.signal.aborted) {
-      const job = await call(`/jobs/${id}`, { signal: controller.signal });
-      if (controller.signal.aborted) return null;
-      status.textContent = job.state === "running" ? "Working…" : job.state;
-      if (job.state === "failed") throw new Error(job.error || "Job failed");
-      if (job.state === "complete") { close(); return job.result; }
-      await sleep(500);
-    }
-    return null;
-  } catch (error) {
-    if (controller.signal.aborted) return null;
-    status.textContent = error.message; throw error;
-  }
-}
-
-async function exportSelection(selection) {
-  const { job } = await call("/export", { method: "POST", body: selection });
-  const result = await awaitJob(job, "Export library");
-  if (!result) return;
-  let close;
-  close = showOverlay(h("div", { class: "pl-editor" }, h("strong", {}, `${result.count} entries exported`),
-    downloadLink(`/jobs/${job}/download`, "Download archive"), btn("Close", () => close())), { className: "pl-narrow" });
-}
-
-function chooseImport() {
-  const input = h("input", { type: "file", accept: ".zip" });
-  input.addEventListener("change", async () => {
-    if (!input.files?.[0]) return;
-    try {
-      const response = await api.fetchApi(`${API}/import/preview`, { method: "POST", body: input.files[0], headers: { "Content-Type": "application/zip" } });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Upload failed");
-      const report = await awaitJob(data.job, "Check archive");
-      if (!report) return;
-      let close;
-      close = showOverlay(h("div", { class: "pl-editor" }, h("strong", {}, "Import preview"),
-        h("div", {}, `${report.new} new · ${report.duplicates} existing · ${report.conflicts.length} annotation conflicts`),
-        h("div", { class: "pl-dim" }, "Local edits and removals are preserved. Missing information, tags, collections and distinct history are merged."),
-        report.conflicts_truncated ? h("div", {}, "Showing a shortened conflict preview. Download the full report for all details.") : null,
-        downloadLink(`/jobs/${data.job}/download`, "Download full preview report"),
-        ...report.conflicts.map((conflict) => h("details", {}, h("summary", {}, `Conflict: ${conflict.field}`),
-          h("div", { class: "pl-pre" }, `Local: ${conflict.local}\nImported: ${conflict.imported}`))),
-        btn("Import archive", async () => {
-          close();
-          const result = await call("/import/commit", { method: "POST", body: { preview_job: data.job } });
-          if (!await awaitJob(result.job, "Import library")) return;
-          reloadAll();
-          let finish;
-          finish = showOverlay(h("div", { class: "pl-editor" }, h("strong", {}, "Import complete"),
-            downloadLink(`/jobs/${result.job}/download`, "Download import report"), btn("Close", () => finish())), { className: "pl-narrow" });
-        }, { primary: true }), btn("Cancel", () => close())), { className: "pl-narrow" });
-    } catch (error) { notify(error.message, "error"); }
-  });
-  input.click();
 }
 
 async function manageCollections(onChange) {
@@ -859,7 +890,14 @@ function generationGallery(pid) {
   let busy = false;
   const more = btn("Load more generations", load);
   const cards = h("div", { class: "pl-gallery-grid" });
-  container.append(cards, more);
+  const previous = btn('Previous generations', () => {
+    if (busy) return;
+    offset = Math.max(0, offset - cards.children.length - 12);
+    cards.replaceChildren();
+    return load();
+  });
+  previous.hidden = true;
+  container.append(cards, previous, more);
   async function load() {
     if (busy || controller.signal.aborted) return;
     busy = true; more.disabled = true;
@@ -887,8 +925,10 @@ function generationGallery(pid) {
             h("div", { class: "pl-pre" }, JSON.stringify(snapshot.stages?.length ? snapshot.stages : snapshot.meta || {}, null, 2))),
           ...(generation.workflows || []).map(workflowActions)));
       }
+      while (cards.children.length > 48) cards.children[0].remove();
       offset += items.length;
       more.hidden = offset >= total;
+      previous.hidden = offset <= cards.children.length;
       if (!total) cards.append(h("div", { class: "pl-dim" }, "No source generations are linked to this entry."));
     } finally { busy = false; more.disabled = false; }
   }
@@ -930,7 +970,10 @@ async function showLibrarySettings() {
         reloadAll(); close(); notify("Library restored; safety backup retained");
       }))),
     h("strong", {}, "Recent jobs"),
-    ...(service.jobs || []).map((job) => h("div", { class: "pl-dim" }, `${job.kind}: ${job.state}${job.error ? " — " + job.error : ""}`)),
+    ...(service.jobs || []).map((job) => h("div", { class: "pl-dim" }, `${job.kind}: ${job.state}${job.error ? " — " + job.error : ""}`,
+      ['queued', 'running', 'uploading'].includes(job.state) ? btn('View progress', async () => { await awaitJob(job.id, job.kind); close(); await showLibrarySettings(); }) : null,
+      job.state === 'complete' && ['export', 'import', 'import_preview'].includes(job.kind) ? downloadLink(`/jobs/${job.id}/download`, job.kind === 'export' ? 'Download archive' : 'Download report') : null,
+      job.state === 'complete' && job.kind === 'import_preview' ? btn('Review import', () => showImportPreview(job.id, job.result)) : null)),
     btn("Close", () => close()));
   close = showOverlay(content, { className: "pl-narrow" });
 }
@@ -939,85 +982,13 @@ async function showLibrarySettings() {
 /* Styles                                                              */
 /* ------------------------------------------------------------------ */
 
-const CSS = `
-.pl-gallery-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
-.pl-generation{border:1px solid var(--pl-line);border-radius:6px;padding:8px;min-width:0;display:flex;flex-direction:column;gap:6px}
-.pl-generation-preview{height:150px;display:flex;align-items:center;justify-content:center;background:var(--pl-panel)}
-.pl-generation-preview img{max-width:100%;max-height:150px;object-fit:contain}
-.pl-player{max-width:100%;max-height:65vh;object-fit:contain}
-.pl-root> .pl-row{flex-shrink:0}
-
-.pl-root,.pl-modal{--pl-fg:var(--fg-color,#ddd);--pl-dim:var(--descrip-text,#9b9b9b);--pl-line:var(--border-color,#4b4b4b);
-  --pl-field:var(--comfy-input-bg,#2b2b2b);--pl-panel:var(--comfy-menu-bg,#1f1f1f);--pl-accent:var(--p-primary-color,#4f8fe8);
-  color:var(--pl-fg);font-size:13px;line-height:1.45}
-.pl-root *,.pl-modal *{box-sizing:border-box}
-.pl-root{display:flex;flex-direction:column;gap:8px;height:100%;min-height:0;padding:10px}
-.pl-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.pl-row.end{justify-content:flex-end}
-.pl-input{flex:1;min-width:0;background:var(--pl-field);color:var(--pl-fg);border:1px solid var(--pl-line);border-radius:5px;padding:6px 8px;font:inherit}
-.pl-input:focus-visible,.pl-btn:focus-visible,.pl-chip:focus-visible,.pl-head:focus-visible{outline:2px solid var(--pl-accent);outline-offset:1px}
-.pl-sort{flex:none}
-.pl-area{resize:vertical}
-.pl-chips{display:flex;flex-wrap:wrap;gap:4px}
-.pl-chip{background:transparent;color:var(--pl-dim);border:1px solid var(--pl-line);border-radius:999px;padding:2px 10px;font:inherit;cursor:pointer}
-.pl-chip.on{background:var(--pl-accent);border-color:var(--pl-accent);color:#fff}
-.pl-btn{background:var(--pl-field);color:var(--pl-fg);border:1px solid var(--pl-line);border-radius:5px;padding:5px 10px;font:inherit;cursor:pointer;white-space:nowrap}
-.pl-btn:hover{border-color:var(--pl-accent)}
-.pl-btn:disabled{opacity:.5;cursor:default}
-.pl-btn.primary{background:var(--pl-accent);border-color:var(--pl-accent);color:#fff}
-.pl-btn.small{padding:2px 8px;font-size:12px}
-.pl-btn.danger:hover{border-color:#d9534f;color:#ef7b77}
-.pl-list{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:6px;padding-right:2px}
-.pl-empty{padding:24px 12px;text-align:center;color:var(--pl-dim)}
-.pl-card{border:1px solid var(--pl-line);border-radius:6px;background:var(--pl-field);flex:none}
-.pl-card.open{border-color:var(--pl-accent)}
-.pl-head{display:flex;gap:10px;padding:8px;cursor:pointer}
-.pl-thumb{width:56px;height:56px;border-radius:4px;object-fit:cover;flex:none;background:var(--pl-panel)}
-.pl-thumb.empty{display:flex;align-items:center;justify-content:center;color:var(--pl-dim);font-size:11px;border:1px dashed var(--pl-line)}
-.pl-main{flex:1;min-width:0}
-.pl-title{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pl-clamp{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
-.pl-clamp.dim{-webkit-line-clamp:2;color:var(--pl-dim)}
-.pl-side{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none}
-.pl-star{background:none;border:0;color:var(--pl-dim);font-size:17px;line-height:1;cursor:pointer;padding:0 2px}
-.pl-star.on{color:#e8b43c}
-.pl-tags{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-top:3px}
-.pl-tag{border:1px solid var(--pl-line);border-radius:4px;padding:0 6px;font-size:12px;color:var(--pl-dim);background:transparent;font-family:inherit}
-.pl-tag.link{cursor:pointer}
-.pl-tag.link:hover{border-color:var(--pl-accent);color:var(--pl-fg)}
-.pl-dim{color:var(--pl-dim);font-size:12px}
-.pl-body{border-top:1px solid var(--pl-line);padding:8px;display:flex;flex-direction:column;gap:10px}
-.pl-block-head{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px;flex-wrap:wrap}
-.pl-btns{display:flex;gap:4px}
-.pl-label{font-weight:600}
-.pl-pre{white-space:pre-wrap;word-break:break-word;background:var(--pl-panel);border:1px solid var(--pl-line);border-radius:4px;padding:6px 8px;max-height:220px;overflow:auto;user-select:text;cursor:text}
-.pl-notes{color:var(--pl-dim);white-space:pre-wrap}
-.pl-files{display:flex;flex-direction:column;gap:1px}
-.pl-file{font-size:12px;color:var(--pl-accent);word-break:break-all;text-decoration:none}
-.pl-file:hover{text-decoration:underline}
-.pl-file.gone{color:var(--pl-dim);text-decoration:line-through}
-.pl-foot{display:flex;justify-content:space-between;align-items:center;min-height:24px}
-.pl-overlay{position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center}
-.pl-modal{background:var(--pl-panel);border:1px solid var(--pl-line);border-radius:8px;display:flex;flex-direction:column;max-width:94vw;max-height:90vh;overflow:hidden}
-.pl-modal.pl-library{width:min(880px,94vw);height:min(780px,88vh)}
-.pl-modal.pl-narrow{width:min(560px,94vw);overflow:auto}
-.pl-modal-head{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid var(--pl-line)}
-.pl-modal.pl-library .pl-root{flex:1}
-.pl-editor{display:flex;flex-direction:column;gap:10px;padding:14px}
-.pl-field{display:flex;flex-direction:column;gap:3px}
-.pl-toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,12px);z-index:10001;background:var(--comfy-menu-bg,#222);color:var(--fg-color,#eee);border:1px solid var(--border-color,#555);border-left:4px solid #4f8fe8;border-radius:6px;padding:8px 14px;opacity:0;pointer-events:none;transition:opacity .15s,transform .15s;font-size:13px}
-.pl-toast[data-kind=warn]{border-left-color:#e8b43c}
-.pl-toast[data-kind=error]{border-left-color:#d9534f}
-.pl-toast.show{opacity:1;transform:translate(-50%,0)}
-.pl-fab{position:fixed;left:12px;bottom:12px;z-index:900}
-@media (prefers-reduced-motion:reduce){.pl-toast{transition:none}}
-`;
 document.head.append(h("style", {}, CSS));
 
 /* ------------------------------------------------------------------ */
 /* Extension registration                                              */
 /* ------------------------------------------------------------------ */
 
+let setupComplete = false;
 app.registerExtension({
   name: "PromptLibrary",
 
@@ -1037,6 +1008,8 @@ app.registerExtension({
   ],
 
   setup() {
+    if (setupComplete) return;
+    setupComplete = true;
     if (app.extensionManager?.registerSidebarTab) {
       app.extensionManager.registerSidebarTab({
         id: "prompt-library",
@@ -1046,10 +1019,7 @@ app.registerExtension({
         type: "custom",
         render: (container) => {
           container.style.height = "100%";
-          const panel = createPanel();
-          panels.add(panel);
-          container.append(panel.el);
-          panel.reload();
+          return mountSidebar(container);
         },
       });
     } else {
@@ -1057,27 +1027,12 @@ app.registerExtension({
       document.body.append(h("div", { class: "pl-fab" }, btn("Prompt library", () => openLibrary())));
     }
 
-    // Also observe startup scans and backend retries, which can finish without a browser request.
-    let polling = false;
-    let lastFinished = null;
-    setInterval(async () => {
-      for (const panel of [...panels]) if (!panel.el.isConnected) { panel.dispose(); panels.delete(panel); }
-      if (!panels.size || polling) return;
-      polling = true;
-      try {
-        const st = await call("/status");
-        panels.forEach((panel) => panel.onScan?.(st));
-        if (!st.running && st.finished !== lastFinished) {
-          lastFinished = st.finished;
-          reloadAll();
-        }
-      } catch (error) { console.warn("[Prompt Library] status unavailable", error); }
-      finally { polling = false; }
-    }, 2000);
+
   },
 
   beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== "PromptLibrary") return;
+    if (nodeData.name !== "PromptLibrary" || nodeType.prototype._promptLibraryWidgets) return;
+    nodeType.prototype._promptLibraryWidgets = true;
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
       const result = onNodeCreated?.apply(this, arguments);

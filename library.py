@@ -206,7 +206,13 @@ def permitted_path(root, path, preferences):
         roots = [os.path.realpath(root)]
         if preferences['follow_symlinks']:
             roots += preferences.get('allowed_external_roots', [])
-        return any(os.path.commonpath([resolved, allowed]) == allowed for allowed in roots)
+        for allowed in roots:
+            try:
+                if os.path.commonpath([resolved, allowed]) == allowed:
+                    return True
+            except ValueError:  # Different Windows drives cannot share a root.
+                continue
+        return False
     except (OSError, ValueError):
         return False
 
@@ -306,14 +312,21 @@ def validate_selection(selection):
             raise ValueError('Invalid selection filter value')
 
 
-def selected_ids(selection):
+def iter_selected_ids(selection):
     if 'ids' in selection:
-        ids = list(dict.fromkeys(int(i) for i in selection['ids']))
         with db.db() as conn:
-            return [i for i in ids if conn.execute('SELECT 1 FROM prompts WHERE id=? AND deleted=0', (i,)).fetchone()]
-    filters = selection.get('filters', {})
-    allowed = {k: v for k, v in filters.items() if k in ('search', 'flt', 'collection')}
-    return db.matching_ids(**allowed)
+            conn.execute('CREATE TEMP TABLE selection_ids(id INTEGER PRIMARY KEY)')
+            conn.executemany('INSERT OR IGNORE INTO selection_ids VALUES (?)', ((int(i),) for i in selection['ids']))
+            for row in conn.execute('SELECT p.id FROM prompts p JOIN selection_ids s ON s.id=p.id WHERE p.deleted=0 ORDER BY p.id'):
+                yield row[0]
+    else:
+        filters = selection.get('filters', {})
+        allowed = {k: v for k, v in filters.items() if k in ('search', 'flt', 'collection')}
+        yield from db.iter_matching_ids(**allowed)
+
+
+def selected_ids(selection):
+    return list(iter_selected_ids(selection))
 
 
 def bulk(selection, action, value=None):

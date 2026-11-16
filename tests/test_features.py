@@ -415,10 +415,15 @@ class FeatureTests(unittest.TestCase):
         service.tick(now, schedule)
         self.assertEqual(schedule['backup'], now + 24 * 3600)
 
-        # Test failure reporting
-        with patch.object(archives, 'create_backup', side_effect=RuntimeError('simulated disk failure')):
+        # Wait for the first isolated worker before testing a subsequent failure.
+        for _ in range(200):
+            if not service._futures:
+                break
+            time.sleep(.01)
+        # Fault injection targets the parent/child protocol boundary.
+        with patch.object(service.job_process, 'run', side_effect=RuntimeError('simulated disk failure')):
             schedule = {'backup': 0}
-            service.tick(now + 10, schedule)
+            service.tick(now + 24 * 3600 + 10, schedule)
             time.sleep(0.05)
             with service._job_lock:
                 failed = [j for j in service._jobs.values() if j['kind'] == 'scheduled_backup' and j['state'] == 'failed']

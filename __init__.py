@@ -17,6 +17,8 @@ try:
     db.init()
     from server import PromptServer
     PromptServer.instance.app.on_startup.append(service.startup)
+    # Stop workers before aiohttp waits for in-flight request handlers to drain.
+    PromptServer.instance.app.on_shutdown.append(service.cleanup)
     PromptServer.instance.app.on_cleanup.append(service.cleanup)
 except Exception as e:  # never stop ComfyUI from starting
     print(f"[Prompt Library] backend failed to start: {e}")

@@ -7,7 +7,11 @@ import json
 import os
 import re
 import shutil
-import subprocess
+
+try:
+    from . import media_process
+except ImportError:  # Standalone output audit tool.
+    import media_process
 
 EXTRACTOR_VERSION = 4
 
@@ -44,10 +48,8 @@ def read_media(path, mtype):
     try:
         if os.path.splitext(path)[1].lower() == ".avif":
             try:
-                from PIL import Image
-                with Image.open(path) as image:
-                    animated = getattr(image, "is_animated", False)
-                return _read_image(path), "video" if animated else "image", None
+                data = json.loads(media_process.pyav('avif_metadata', path))
+                return data['metadata'], 'video' if data['animated'] else 'image', None
             except Exception:
                 meta, streams = _probe(path)
                 animated = any(int(s.get("nb_frames", 0) or 0) > 1 for s in streams)
@@ -64,12 +66,9 @@ def read_metadata(path, mtype):
 def _probe(path):
     if not shutil.which("ffprobe"):
         raise RuntimeError("Install PyAV for audio/video, or FFmpeg (ffprobe) as a fallback")
-    result = subprocess.run(["ffprobe", "-v", "error", "-show_format", "-show_streams",
-                             "-of", "json", os.path.abspath(path)],
-                            capture_output=True, text=True, timeout=30)
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip()[:1000] or "ffprobe could not read this file")
-    data = json.loads(result.stdout)
+    result = media_process.run(["ffprobe", "-v", "error", "-show_format", "-show_streams",
+                                "-of", "json", os.path.abspath(path)])
+    data = json.loads(result)
     out = {k.lower(): v for k, v in data.get("format", {}).get("tags", {}).items()}
     for stream in data.get("streams", []):
         for key, value in stream.get("tags", {}).items():
@@ -78,6 +77,10 @@ def _probe(path):
 
 
 def _read_image(path):
+    return json.loads(media_process.pyav('image_metadata', path))
+
+
+def _read_image_local(path):
     from PIL import Image
 
     out = {}
@@ -106,15 +109,7 @@ def _read_image(path):
 
 def _read_av(path):
     try:
-        import av
-        out = {}
-        with av.open(path) as container:
-            for key, val in (container.metadata or {}).items():
-                out[str(key).lower()] = val
-            for stream in container.streams:
-                for key, val in (stream.metadata or {}).items():
-                    out.setdefault(str(key).lower(), val)
-        return out
+        return json.loads(media_process.pyav('metadata', path))
     except Exception as first:
         try:
             return _probe(path)[0]

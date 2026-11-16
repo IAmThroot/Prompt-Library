@@ -7,13 +7,17 @@ from pathlib import Path
 import threading
 import time
 
-from . import db, library
+from . import db, library, cancellation, job_executor, job_process
 
 maintenance = threading.RLock()
 _stop = threading.Event()
 _thread = None
 _executor = None
 _jobs = {}
+_futures = {}
+_closing = False
+_job_cancel = threading.Event()
+SHUTDOWN_GRACE = 10
 _job_lock = threading.RLock()
 _service_state = {'running': False, 'last_error': None, 'next_scan': None, 'next_backup': None}
 
@@ -99,6 +103,9 @@ def reconcile():
                     for artifact in _artifacts(item):
                         artifact.unlink(missing_ok=True)
                     _persist(item)
+                elif item['state'] == 'failed':
+                    for artifact in _artifacts(item):
+                        artifact.unlink(missing_ok=True)
             except (ValueError, KeyError, TypeError):
                 path.unlink(missing_ok=True)
         owned = {path for item in _jobs.values() for path in _artifacts(item)}
@@ -110,12 +117,17 @@ def reconcile():
 
 
 def reserve(kind, upload=None, dependencies=()):
+    if _closing:
+        raise JobCapacityError('Prompt Library is shutting down')
+    archive_max_mb = library.settings()['archive_max_mb']
     with _job_lock:
+        if _closing:
+            raise JobCapacityError("Prompt Library is shutting down")
         if sum(j['state'] in ACTIVE for j in _jobs.values()) >= MAX_ACTIVE:
             raise JobCapacityError('Job queue is full; retry after an active job finishes')
         if any(dep not in _jobs for dep in dependencies):
             raise KeyError('Input preview has expired')
-        size = library.settings()['archive_max_mb'] * 1024**2 if kind in ('export', 'import_preview') else 0
+        size = archive_max_mb * 1024**2 if kind in ('export', 'import_preview') else 0
         if kind in ('import', 'import_preview'):
             size += 256 * 1024**2  # bounded full conflict report
         # Pin dependencies before reclaiming terminal artifacts.
@@ -152,6 +164,7 @@ def compact_report(report, path):
         size = 0
         with open(temporary, 'wb') as output:
             for text in json.JSONEncoder(ensure_ascii=False).iterencode(report):
+                cancellation.checkpoint()
                 chunk = text.encode('utf-8')
                 size += len(chunk)
                 if size > 256 * 1024**2:
@@ -177,8 +190,11 @@ def submit(kind, action, jid=None, dependencies=()):
     global _executor
     jid = jid or reserve(kind, dependencies=dependencies)
     with _job_lock:
+        if _closing:
+            fail(jid, 'Cancelled during shutdown')
+            raise JobCapacityError('Prompt Library is shutting down')
         if _executor is None:
-            _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='prompt-library-jobs')
+            _executor = job_executor.Executor()
         _jobs[jid]['state'] = 'queued'
         _persist(_jobs[jid])
         def run():
@@ -186,21 +202,54 @@ def submit(kind, action, jid=None, dependencies=()):
                 with _job_lock:
                     _jobs[jid]['state'] = 'running'
                     _persist(_jobs[jid])
-                result = action(jid)
+                with cancellation.scope(_job_cancel):
+                    cancellation.checkpoint()
+                    result = action(jid)
                 with _job_lock:
                     if _bytes(_jobs[jid]) > _jobs[jid]['reserved_bytes'] and kind not in ('backup', 'scheduled_backup', 'restore'):
                         raise JobCapacityError('Job exceeded its reserved temporary storage')
+                    if _jobs[jid]['state'] == 'failed':
+                        return
                     _jobs[jid].update(state='complete', result=result, finished_at=time.time(), reserved_bytes=0)
                     _persist(_jobs[jid])
                     prune()
             except Exception as exc:
                 fail(jid, exc)
         try:
-            _executor.submit(run)
+            future = _executor.submit(run)
+            _futures[jid] = future
+            def finished(done):
+                with _job_lock:
+                    _futures.pop(jid, None)
+                    if done.cancelled() and _jobs.get(jid, {}).get('state') in ACTIVE:
+                        fail(jid, 'Cancelled during shutdown')
+            future.add_done_callback(finished)
         except Exception as exc:
             fail(jid, exc)
             raise
         return jid
+
+
+def submit_operation(kind, arguments, jid=None, dependencies=()):
+    """Production jobs use a fixed subprocess protocol, never pickled callables."""
+    jid = jid or reserve(kind, dependencies=dependencies)
+    args = dict(arguments)
+    if kind == 'export':
+        args['path'] = str(job_file(jid, '.zip'))
+    elif kind in ('import', 'import_preview'):
+        args['report'] = str(job_file(jid, '.json'))
+    def action(_):
+        # The child has its own locks. Keep parent writers/scans out throughout
+        # the operation, including restore's safety snapshot and replacement.
+        with maintenance, db._lock:
+            cancellation.checkpoint()
+            try:
+                return job_process.run(kind, args, db._db_path, db.output_root())
+            finally:
+                from . import restore_recovery
+                db._blocked_for_recovery = restore_recovery.journal_path().exists()
+                db.invalidate_thumbs()
+    return submit(kind, action, jid=jid)
 
 
 def job(jid):
@@ -239,7 +288,7 @@ def tick(now, schedule):
             with _job_lock:
                 active = any(j['kind']=='scheduled_backup' and j['state'] in ('queued','running') for j in _jobs.values())
             if not active:
-                submit('scheduled_backup',lambda jid: archives.create_backup(True))
+                submit_operation('scheduled_backup', {})
             # One attempt per interval, including unchanged libraries. Retry failures in 60 seconds.
             schedule['backup'] = now + prefs['backup_interval_hours']*3600
         else:
@@ -249,11 +298,27 @@ def tick(now, schedule):
 
 
 def start():
-    global _thread
+    global _thread, _closing
     if _thread and _thread.is_alive():
         return
     from . import scanner
+    from . import restore_recovery
+    if any(not future.done() for future in _futures.values()):
+        raise RuntimeError('Previous archive supervisor has not stopped yet')
+    if scanner._worker and scanner._worker.is_alive():
+        raise RuntimeError('Previous scan is still stopping')
+    scanner._cancel.clear()
+    job_process.resume()
+    restore_recovery.recover()
+    with _job_lock:
+        _closing = False
+        _job_cancel.clear()
+    from . import media_process
+    media_process.resume()
+    from . import staging
+    staging.reclaim(db.data_dir())
     reconcile()
+    db.cleanup_orphan_previews()
     scanner._stopping = False
     _stop.clear()
     def run():
@@ -284,22 +349,46 @@ def start():
 
 
 def stop():
-    global _executor
-    from . import scanner
+    global _executor, _closing
+    from . import scanner, media_process
+    if _closing and _executor is None and not _futures:
+        return
+    deadline = time.monotonic() + SHUTDOWN_GRACE
+    _closing = True
+    job_process.close_admission()
     _stop.set()
-    if _thread:
-        _thread.join(timeout=5)
-    scanner.stop()
+    scanner.request_stop()
+    media_process.stop()
     with _job_lock:
+        futures = list(_futures.values())
+        for future in futures:
+            future.cancel()
+        for item in list(_jobs.values()):
+            if item['state'] in ('queued', 'uploading'):
+                item.update(state='failed', error='Cancelled during shutdown', finished_at=time.time(), reserved_bytes=0)
+                _persist(item)
         executor, _executor = _executor, None
+    futures = [future for future in futures if not future.cancelled()]
+    # Leave a small part of the deadline for supervisors to reap killed workers.
+    remaining = max(0, deadline - time.monotonic() - min(.25, SHUTDOWN_GRACE / 4))
+    if futures:
+        concurrent.futures.wait(futures, timeout=remaining)
+    _job_cancel.set()
+    job_process.terminate()
+    if futures:
+        concurrent.futures.wait(futures, timeout=max(0, deadline - time.monotonic()))
     if executor:
-        executor.shutdown(wait=True, cancel_futures=True)
-    with _job_lock:
-        for item in _jobs.values():
-            if item['state'] == 'queued':
-                fail(item['id'], 'Cancelled during shutdown')
+        executor.shutdown(wait=False, cancel_futures=True)
+    scanner.stop(timeout=max(0, deadline - time.monotonic()))
     if _thread:
-        _thread.join()
+        _thread.join(timeout=max(0, deadline - time.monotonic()))
+    with _job_lock:
+        for item in list(_jobs.values()):
+            if item['state'] in ACTIVE:
+                item.update(state='failed', error='Interrupted during shutdown; operation was not replayed',
+                            finished_at=time.time(), reserved_bytes=0)
+                _persist(item)
+
 
 
 async def startup(app):
