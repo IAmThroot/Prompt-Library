@@ -46,8 +46,16 @@ CREATE INDEX IF NOT EXISTS idx_files_prompt ON files(prompt_id);
 """
 
 _lock = threading.RLock()
+_lock_stats_guard = threading.Lock()
+_lock_stats = {"acquisitions": 0, "total_wait_ms": 0.0, "max_wait_ms": 0.0,
+               "total_hold_ms": 0.0, "max_hold_ms": 0.0, "slow_queries": 0}
 _db_path = None
 _blocked_for_recovery = False
+
+
+def lock_stats():
+    with _lock_stats_guard:
+        return dict(_lock_stats)
 
 
 class RecoveryRequired(RuntimeError):
@@ -109,8 +117,20 @@ def init():
             extractor INTEGER NOT NULL, snapshot TEXT NOT NULL, created_at REAL NOT NULL,
             UNIQUE(root,path,mtime,size,extractor))""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_generations_prompt ON generations(prompt_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_generations_prompt_mtime ON generations(prompt_id, mtime DESC, id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_prompts_last_seen ON prompts(deleted, last_seen DESC, id DESC)")
         conn.execute("""CREATE TABLE IF NOT EXISTS prompt_details (
             prompt_id INTEGER PRIMARY KEY, details TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS prompt_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            prompt_id INTEGER NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            positive TEXT NOT NULL DEFAULT '',
+            negative TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_prompt_versions_prompt ON prompt_versions(prompt_id, id DESC)")
         from . import library
         library.migrate(conn)
 
@@ -126,24 +146,40 @@ def _cancel_query():
 @contextmanager
 def db():
     cancellation.checkpoint()
+    wait_start = time.perf_counter()
     with _lock:
-        cancellation.checkpoint()
-        if _blocked_for_recovery:
-            raise RecoveryRequired('Interrupted restore requires recovery before library access; restart ComfyUI')
-        conn = sqlite3.connect(_db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.set_progress_handler(lambda: _cancel_query(), 10000)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        acquired = time.perf_counter()
+        wait_ms = (acquired - wait_start) * 1000.0
         try:
-            yield conn
             cancellation.checkpoint()
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+            if _blocked_for_recovery:
+                raise RecoveryRequired('Interrupted restore requires recovery before library access; restart ComfyUI')
+            conn = sqlite3.connect(_db_path, timeout=30)
+            conn.row_factory = sqlite3.Row
+            conn.set_progress_handler(lambda: _cancel_query(), 10000)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            try:
+                yield conn
+                cancellation.checkpoint()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            hold_ms = (time.perf_counter() - acquired) * 1000.0
+            with _lock_stats_guard:
+                _lock_stats["acquisitions"] += 1
+                _lock_stats["total_wait_ms"] += wait_ms
+                if wait_ms > _lock_stats["max_wait_ms"]:
+                    _lock_stats["max_wait_ms"] = wait_ms
+                _lock_stats["total_hold_ms"] += hold_ms
+                if hold_ms > _lock_stats["max_hold_ms"]:
+                    _lock_stats["max_hold_ms"] = hold_ms
+                if hold_ms >= 250.0:
+                    _lock_stats["slow_queries"] += 1
 
 
 # --------------------------------------------------------------------------- #
@@ -198,6 +234,18 @@ def save_prompt(data, title="", tags="", notes=""):
         return upsert_prompt(conn, data, explicit=True, title=title.strip(), tags=tags.strip(), notes=notes.strip())
 
 
+MAX_PROMPT_VERSIONS = 50
+
+
+def _record_version(conn, pid, row):
+    conn.execute("""INSERT INTO prompt_versions(prompt_id,title,positive,negative,tags,notes,created_at)
+        VALUES (?,?,?,?,?,?,?)""",
+        (pid, row["title"], row["positive"], row["negative"], row["tags"], row["notes"], time.time()))
+    conn.execute("""DELETE FROM prompt_versions WHERE prompt_id=? AND id NOT IN (
+        SELECT id FROM prompt_versions WHERE prompt_id=? ORDER BY id DESC LIMIT ?)""",
+        (pid, pid, MAX_PROMPT_VERSIONS))
+
+
 def update_prompt(pid, fields):
     with db() as conn:
         row = conn.execute("SELECT * FROM prompts WHERE id=?", (pid,)).fetchone()
@@ -228,9 +276,41 @@ def update_prompt(pid, fields):
                     return copy_id
                 vals.update(positive=pos, negative=neg, hash=prompt_hash(pos, neg, json.loads(row["extra"])))
 
+        if vals and any(vals.get(k, row[k]) != row[k] for k in ("title", "positive", "negative", "tags", "notes")):
+            _record_version(conn, pid, row)
+
         vals["updated_at"] = time.time()
         try:
             conn.execute(f"UPDATE prompts SET {','.join(k + '=?' for k in vals)} WHERE id=?", (*vals.values(), pid))
+        except sqlite3.IntegrityError:
+            raise ValueError("Another prompt in the library already has this exact text.")
+        return pid
+
+
+def prompt_versions(pid):
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM prompts WHERE id=?", (pid,)).fetchone():
+            raise KeyError(pid)
+        return [dict(r) for r in conn.execute(
+            "SELECT id,prompt_id,title,positive,negative,tags,notes,created_at FROM prompt_versions WHERE prompt_id=? ORDER BY id DESC",
+            (pid,))]
+
+
+def restore_prompt_version(pid, version_id):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM prompts WHERE id=?", (pid,)).fetchone()
+        if not row:
+            raise KeyError(pid)
+        version = conn.execute("SELECT * FROM prompt_versions WHERE id=? AND prompt_id=?", (version_id, pid)).fetchone()
+        if not version:
+            raise KeyError(version_id)
+        _record_version(conn, pid, row)
+        digest = prompt_hash(version["positive"], version["negative"], json.loads(row["extra"] or "[]"))
+        try:
+            conn.execute("""UPDATE prompts SET title=?,positive=?,negative=?,tags=?,notes=?,hash=?,updated_at=?
+                WHERE id=?""",
+                (version["title"], version["positive"], version["negative"], version["tags"], version["notes"],
+                 digest, time.time(), pid))
         except sqlite3.IntegrityError:
             raise ValueError("Another prompt in the library already has this exact text.")
         return pid
@@ -476,7 +556,8 @@ def _row(r):
     return d
 
 
-def prompt_filter(search="", flt="all", collection=None):
+def prompt_filter(search="", flt="all", collection=None, model="", lora="", sampler="",
+                  scheduler="", seed="", resolution="", date_from=None, date_to=None):
     where, args = ["p.deleted=0"], []
     for term in search.split():
         where.append("(" + " OR ".join(f"p.{c} LIKE ? ESCAPE '\\'" for c in
@@ -492,22 +573,57 @@ def prompt_filter(search="", flt="all", collection=None):
     if collection:
         where.append("EXISTS (SELECT 1 FROM collection_prompts cp WHERE cp.prompt_id=p.id AND cp.collection_id=?)")
         args.append(collection)
+    meta_filters = []
+    for field, value in (("model", model), ("lora", lora), ("sampler", sampler),
+                         ("scheduler", scheduler), ("seed", seed), ("resolution", resolution)):
+        term = str(value or "").strip()
+        if term:
+            meta_filters.append((field, _like(term)))
+    if meta_filters:
+        meta_clauses = []
+        meta_args = []
+        for field, pattern in meta_filters:
+            # Match the specific JSON key first to avoid cross-field false positives (e.g. sampler vs model).
+            meta_clauses.append(
+                f"CAST(COALESCE("
+                f"json_extract(CASE WHEN json_valid(g.snapshot) THEN g.snapshot END, '$.meta.{field}'), "
+                f"json_extract(CASE WHEN json_valid(p.meta) THEN p.meta END, '$.{field}'), "
+                f"'' ) AS TEXT) LIKE ? ESCAPE '\\'"
+            )
+            meta_args.append(pattern)
+        # Single LEFT JOINed subquery via EXISTS evaluates representative snapshot once for all active filters.
+        where.append(
+            "EXISTS (SELECT 1 FROM (SELECT (SELECT snapshot FROM generations "
+            "WHERE prompt_id=p.id ORDER BY mtime DESC,id DESC LIMIT 1) AS snapshot) g "
+            f"WHERE {' AND '.join(meta_clauses)})"
+        )
+        args += meta_args
+    if date_from is not None:
+        where.append("p.last_seen >= ?")
+        args.append(float(date_from))
+    if date_to is not None:
+        where.append("p.last_seen <= ?")
+        args.append(float(date_to))
     return " AND ".join(where), args
 
 
-def iter_matching_ids(search="", flt="all", collection=None):
-    clause, args = prompt_filter(search, flt, collection)
+def iter_matching_ids(search="", flt="all", collection=None, **filters):
+    clause, args = prompt_filter(search, flt, collection, **filters)
     with db() as conn:
         for row in conn.execute(f"SELECT p.id FROM prompts p WHERE {clause} ORDER BY p.id", args):
             yield row[0]
 
 
-def matching_ids(search="", flt="all", collection=None):
-    return list(iter_matching_ids(search, flt, collection))
+def matching_ids(search="", flt="all", collection=None, **filters):
+    return list(iter_matching_ids(search, flt, collection, **filters))
 
 
-def list_prompts(search="", flt="all", sort="latest", offset=0, limit=50, collection=None):
-    clause, args = prompt_filter(search, flt, collection)
+def list_prompts(search="", flt="all", sort="latest", offset=0, limit=50, collection=None,
+                 model="", lora="", sampler="", scheduler="", seed="", resolution="",
+                 date_from=None, date_to=None):
+    clause, args = prompt_filter(search, flt, collection, model=model, lora=lora, sampler=sampler,
+                                 scheduler=scheduler, seed=seed, resolution=resolution,
+                                 date_from=date_from, date_to=date_to)
     order = {"oldest": "p.last_seen ASC", "added": "p.created_at DESC"}.get(sort, "p.last_seen DESC")
     with db() as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM prompts p WHERE {clause}", args).fetchone()[0]
@@ -521,6 +637,81 @@ def list_prompts(search="", flt="all", sort="latest", offset=0, limit=50, collec
                 FROM prompts p WHERE {clause} ORDER BY {order}, p.id DESC LIMIT ? OFFSET ?""",
             (*args, limit, offset)).fetchall()
     return {"total": total, "items": [_row(r) for r in rows]}
+
+
+def _dir_size(path):
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    for root, _, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def health(check_integrity=False):
+    root = data_dir()
+    db_file = _db_path or os.path.join(root, "library.db")
+    size = lambda p: os.path.getsize(p) if os.path.exists(p) else 0
+    with db() as conn:
+        counts = {
+            "prompts": conn.execute("SELECT COUNT(*) FROM prompts WHERE deleted=0").fetchone()[0],
+            "deleted_prompts": conn.execute("SELECT COUNT(*) FROM prompts WHERE deleted=1").fetchone()[0],
+            "generations": conn.execute("SELECT COUNT(*) FROM generations").fetchone()[0],
+            "files": conn.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+            "missing_files": conn.execute("SELECT COUNT(*) FROM files WHERE missing=1").fetchone()[0],
+            "orphan_files": conn.execute("SELECT COUNT(*) FROM files f WHERE f.prompt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM prompts p WHERE p.id=f.prompt_id)").fetchone()[0],
+            "versions": conn.execute("SELECT COUNT(*) FROM prompt_versions").fetchone()[0],
+        }
+        integrity = None
+        fk_issues = None
+        if check_integrity:
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            fk_issues = len(conn.execute("PRAGMA foreign_key_check").fetchall())
+    # Walk preview directories outside db._lock so large caches do not block library queries.
+    result = {
+        "database_bytes": size(db_file),
+        "wal_bytes": size(db_file + "-wal"),
+        "shm_bytes": size(db_file + "-shm"),
+        "thumbs_bytes": _dir_size(os.path.join(root, "thumbs")),
+        "previews_bytes": _dir_size(os.path.join(root, "previews")),
+        "counts": counts,
+        "lock": lock_stats(),
+    }
+    if check_integrity:
+        result["integrity_check"] = integrity
+        result["foreign_key_issues"] = fk_issues
+    return result
+
+
+def checkpoint_wal():
+    with db() as conn:
+        busy, log, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    return {"busy": busy, "log": log, "checkpointed": checkpointed}
+
+
+def reclaim_space():
+    """Truncate WAL, VACUUM the database, and prune orphaned preview files."""
+    from . import service
+    db_file = _db_path or os.path.join(data_dir(), "library.db")
+    size = lambda p: os.path.getsize(p) if os.path.exists(p) else 0
+    with service.maintenance:
+        before = size(db_file) + size(db_file + "-wal")
+        with _lock:
+            if _blocked_for_recovery:
+                raise RecoveryRequired('Interrupted restore requires recovery before library access; restart ComfyUI')
+            conn = sqlite3.connect(_db_path, timeout=30, isolation_level=None)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+        cleanup_orphan_previews()
+        after = size(db_file) + size(db_file + "-wal")
+    return {"before_bytes": before, "after_bytes": after, "reclaimed_bytes": max(0, before - after)}
 
 
 def prompt_files(pid):

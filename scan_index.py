@@ -21,7 +21,7 @@ class ScanIndex:
             self.conn.execute('DETACH DATABASE source')
             self.conn.executescript('''
                 CREATE TABLE seen(path TEXT PRIMARY KEY);
-                CREATE TABLE todo(path TEXT,full TEXT,media TEXT,mtime REAL,size INTEGER);
+                CREATE TABLE todo(path TEXT,full TEXT,media TEXT,mtime REAL,size INTEGER,mtime_ns TEXT,device TEXT,inode TEXT);
                 CREATE TABLE visited(device TEXT,inode TEXT,PRIMARY KEY(device,inode));
                 CREATE TABLE excluded(prefix TEXT PRIMARY KEY);
             ''')
@@ -49,7 +49,7 @@ class ScanIndex:
         return bool(self.conn.execute('INSERT OR IGNORE INTO visited VALUES (?,?)', (str(device), str(inode))).rowcount)
 
     def enqueue(self, item):
-        self.conn.execute('INSERT INTO todo VALUES (?,?,?,?,?)', item)
+        self.conn.execute('INSERT INTO todo VALUES (?,?,?,?,?,?,?,?)', item)
 
     def count(self):
         return self.conn.execute('SELECT COUNT(*) FROM todo').fetchone()[0]

@@ -1,6 +1,6 @@
 # Prompt Library for ComfyUI
 
-**Version 1.1.0**
+**Version 1.2.0**
 
 Prompt Library is an extension and custom node for [ComfyUI](https://github.com/Comfy-Org/ComfyUI) that automatically indexes prompts, parameters, and workflows from your generated media (images, video, and audio). It maintains an independent, searchable SQLite database of your generation history so your prompts and workflows remain accessible even after output files are deleted or moved.
 
@@ -191,6 +191,8 @@ External media links require two settings: enable **Follow linked files and fold
 Background jobs use one worker with at most 32 active/queued/uploading jobs. Terminal jobs and their files are retained for up to 24 hours, with at most 1,000 job records and an 8 GiB budget for job artifacts and upload/output reservations. Old terminal artifacts may be reclaimed earlier to make room; active jobs and their inputs are protected. Recovery backups are outside this temporary-job budget. Full conflict reports are stored on disk (up to 256 MiB); the UI shows at most 100 conflicts with long fields shortened. Download the full report before it expires. Interrupted jobs are marked failed after restart and are not automatically replayed.
 
 For API clients, bulk operations must explicitly supply exactly one selection form: `{"ids":[1,2]}` or `{"filters":{"search":"portrait"}}`. Missing or malformed selections return HTTP 400. Empty IDs affect nothing; explicit empty filters select all matching entries. A full job queue or exhausted temporary storage returns HTTP 429 with `Retry-After: 30`. Export retains its existing empty-selection behavior.
+
+JSON request bodies are bounded to 16 MiB and return HTTP 413 when exceeded. Because the extension registers destructive routes inside ComfyUI (deleting prompts, updating settings, importing archives, and restoring backups), it assumes a trusted ComfyUI server environment and relies on the host's network binding, authentication, and origin protections. Do not expose ComfyUI directly to untrusted networks without those controls.
 
 ### Additional regression checks
 

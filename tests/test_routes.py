@@ -28,9 +28,17 @@ class Routes:
         return attach
 
 
+class HTTPRequestEntityTooLarge(Exception):
+    def __init__(self, max_size=0, actual_size=0, text='', content_type=''):
+        super().__init__(text)
+        self.status = 413
+        self.text = text
+
+
 registry=Routes()
 web=types.SimpleNamespace(json_response=lambda data,**kw:Response(data,**kw),Response=Response,
-                          FileResponse=lambda path,**kw:Response({'file':str(path)},**kw))
+                          FileResponse=lambda path,**kw:Response({'file':str(path)},**kw),
+                          HTTPRequestEntityTooLarge=HTTPRequestEntityTooLarge)
 server=types.ModuleType('server');server.PromptServer=types.SimpleNamespace(instance=types.SimpleNamespace(routes=registry))
 aio=types.ModuleType('aiohttp');aio.web=web
 # Route imports use the actual storage implementation and only adapt HTTP objects.
@@ -58,6 +66,13 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(result.data['ids'], [pid])
         result = self.run_async(routes.selection(Request({'filters': {}})))
         self.assertEqual(result.data['ids'], [pid])
+
+    def test_oversized_json_body_rejected(self):
+        request = Request({'positive': 'too big'})
+        request.content_length = routes.MAX_JSON_BODY + 1
+        with self.assertRaises(HTTPRequestEntityTooLarge) as ctx:
+            self.run_async(routes._body(request))
+        self.assertEqual(ctx.exception.status, 413)
     setUp=base.StorageTests.setUp
     def tearDown(self):
         service.stop();base.scanner._stopping=False

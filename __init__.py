@@ -4,7 +4,7 @@ Collects prompts from the metadata of your generated images, audio and video, ke
 in a searchable library (even after the files are deleted), and lets you copy them back
 into your workflow.
 """
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 

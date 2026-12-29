@@ -523,7 +523,7 @@ class FeatureTests(unittest.TestCase):
         init_mod = importlib.util.module_from_spec(init_spec)
         init_mod.__package__ = base.PACKAGE
         init_spec.loader.exec_module(init_mod)
-        self.assertEqual(init_mod.__version__, "1.1.0")
+        self.assertEqual(init_mod.__version__, "1.2.0")
         self.assertIn("__version__", init_mod.__all__)
 
 if __name__=='__main__':unittest.main()

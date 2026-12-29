@@ -2,14 +2,21 @@
 import asyncio
 import functools
 import json
+import math
+import re
 import sqlite3
 
 from aiohttp import web
 from server import PromptServer
 
-from . import db, extract, scanner, library, archives, service
+from . import db, extract, scanner, library, archives, service, insights
 
 routes = PromptServer.instance.routes
+_PATH_RE = re.compile(r'(?:[A-Za-z]:\\|/(?:home|root|tmp|var|run|mnt|media|opt|usr)/)[^\s"\':,]+')
+
+
+def _safe_error(exc):
+    return _PATH_RE.sub('[path]', str(exc))
 
 
 def _int(value, default):
@@ -19,9 +26,35 @@ def _int(value, default):
         return default
 
 
+MAX_JSON_BODY = 16 * 1024 * 1024
+
+
 async def _body(request):
+    content_length = getattr(request, 'content_length', None)
+    if isinstance(content_length, int) and not isinstance(content_length, bool):
+        if content_length < 0:
+            raise web.HTTPBadRequest(text=json.dumps({'error': 'Invalid Content-Length header'}),
+                                     content_type='application/json')
+        if content_length > MAX_JSON_BODY:
+            raise web.HTTPRequestEntityTooLarge(max_size=MAX_JSON_BODY, actual_size=content_length,
+                                                text=json.dumps({'error': 'JSON body exceeds limit'}),
+                                                content_type='application/json')
     try:
-        data = await request.json()
+        content = getattr(request, 'content', None)
+        if content is not None and hasattr(content, 'iter_chunked'):
+            chunks, size = [], 0
+            async for chunk in content.iter_chunked(64 * 1024):
+                size += len(chunk)
+                if size > MAX_JSON_BODY:
+                    raise web.HTTPRequestEntityTooLarge(max_size=MAX_JSON_BODY, actual_size=size,
+                                                        text=json.dumps({'error': 'JSON body exceeds limit'}),
+                                                        content_type='application/json')
+                chunks.append(chunk)
+            data = json.loads(b''.join(chunks))
+        else:
+            data = await request.json()
+    except web.HTTPRequestEntityTooLarge:
+        raise
     except Exception as exc:
         raise web.HTTPBadRequest(text=json.dumps({'error': 'Body must be valid JSON'}),
                                  content_type='application/json') from exc
@@ -40,15 +73,25 @@ def guarded(fn):
     async def wrapped(request):
         try:
             return await fn(request)
-        except db.RecoveryRequired as exc:
-            return _error(str(exc), 503)
+        except db.RecoveryRequired:
+            return _error('Interrupted restore requires recovery before library access; restart ComfyUI', 503)
         except service.JobCapacityError as exc:
-            return web.json_response({'error': str(exc)}, status=429, headers={'Retry-After': '30'})
+            return web.json_response({'error': _safe_error(exc)}, status=429, headers={'Retry-After': '30'})
         except KeyError:
             return _error('Not found',404)
         except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
-            return _error(str(exc),400)
+            return _error(_safe_error(exc),400)
     return wrapped
+
+
+def _float_or_none(value):
+    if value in (None, ""):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 @routes.get("/prompt_library/list")
@@ -57,7 +100,11 @@ async def list_prompts(request):
     q = request.rel_url.query
     return web.json_response(await asyncio.to_thread(db.list_prompts,
         search=q.get("search", ""), flt=q.get("filter", "all"), sort=q.get("sort", "latest"),
-        offset=max(_int(q.get("offset"), 0), 0), limit=min(max(_int(q.get("limit"), 50), 1), 200), collection=q.get("collection") or None))
+        offset=max(_int(q.get("offset"), 0), 0), limit=min(max(_int(q.get("limit"), 50), 1), 200),
+        collection=q.get("collection") or None,
+        model=q.get("model", ""), lora=q.get("lora", ""), sampler=q.get("sampler", ""),
+        scheduler=q.get("scheduler", ""), seed=q.get("seed", ""), resolution=q.get("resolution", ""),
+        date_from=_float_or_none(q.get("date_from")), date_to=_float_or_none(q.get("date_to"))))
 
 
 @routes.get("/prompt_library/files/{id}")
@@ -347,3 +394,70 @@ async def restore(request):
         raise ValueError('Confirm replacement of the library before restoring')
     bid = request.match_info['id']
     return web.json_response({'job':await asyncio.to_thread(service.submit_operation, 'restore', {'id': bid})})
+
+
+@routes.get('/prompt_library/health')
+@guarded
+async def health(request):
+    check = request.rel_url.query.get('integrity') in ('1', 'true', 'yes')
+    return web.json_response(await asyncio.to_thread(db.health, check))
+
+
+@routes.post('/prompt_library/health/checkpoint')
+@guarded
+async def health_checkpoint(request):
+    return web.json_response(await asyncio.to_thread(db.checkpoint_wal))
+
+
+@routes.post('/prompt_library/health/reclaim')
+@guarded
+async def health_reclaim(request):
+    return web.json_response(await asyncio.to_thread(db.reclaim_space))
+
+
+@routes.get('/prompt_library/prompts/{id}/versions')
+@guarded
+async def prompt_versions(request):
+    pid = _int(request.match_info['id'], 0)
+    return web.json_response({'items': await asyncio.to_thread(db.prompt_versions, pid)})
+
+
+@routes.post('/prompt_library/prompts/{id}/versions/{version_id}/restore')
+@guarded
+async def restore_prompt_version(request):
+    pid = _int(request.match_info['id'], 0)
+    vid = _int(request.match_info['version_id'], 0)
+    return web.json_response({'ok': True, 'id': await asyncio.to_thread(db.restore_prompt_version, pid, vid)})
+
+
+@routes.get('/prompt_library/duplicates')
+@guarded
+async def duplicates(request):
+    q = request.rel_url.query
+    threshold = _float_or_none(q.get('threshold'))
+    limit = _int(q.get('limit'), 50)
+    return web.json_response(await asyncio.to_thread(
+        insights.find_duplicates, 0.75 if threshold is None else threshold, limit))
+
+
+@routes.post('/prompt_library/duplicates/merge')
+@guarded
+async def merge_duplicates(request):
+    body = await _body(request)
+    keep_id = _int(body.get('keep_id'), 0)
+    remove_id = _int(body.get('remove_id'), 0)
+    relink = body.get('relink', True)
+    if keep_id <= 0 or remove_id <= 0:
+        raise ValueError('Provide valid keep_id and remove_id prompt IDs')
+    return web.json_response(await asyncio.to_thread(insights.merge_duplicates, keep_id, remove_id, bool(relink)))
+
+
+@routes.get('/prompt_library/compare')
+@guarded
+async def compare(request):
+    q = request.rel_url.query
+    left = _int(q.get('left'), 0)
+    right = _int(q.get('right'), 0)
+    if left <= 0 or right <= 0:
+        raise ValueError('Provide valid left and right prompt IDs')
+    return web.json_response(await asyncio.to_thread(insights.compare_entries, left, right))

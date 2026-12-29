@@ -24,8 +24,8 @@ class ScanIndexTests(unittest.TestCase):
                 index.exclude('hidden/')
                 index.see('fresh.png')
                 self.assertEqual(set(index.observed()), {'hidden/a.png', 'fresh.png'})
-                index.enqueue(('later', 'later', 'image', 2, 1))
-                index.enqueue(('earlier', 'earlier', 'image', 1, 1))
+                index.enqueue(('later', 'later', 'image', 2, 1, '2000000000', '1', '10'))
+                index.enqueue(('earlier', 'earlier', 'image', 1, 1, '1000000000', '1', '11'))
                 self.assertEqual([row['path'] for row in index.work()], ['earlier', 'later'])
                 self.assertTrue(index.visit(1, 2**64 - 1))
                 self.assertFalse(index.visit(1, 2**64 - 1))
@@ -40,7 +40,7 @@ class ScanIndexTests(unittest.TestCase):
                 for number in range(10000):
                     name = f'{number}.png'
                     index.see(name)
-                    index.enqueue((name, name, 'image', number, 100))
+                    index.enqueue((name, name, 'image', number, 100, str(number * 10**9), '1', str(number)))
                 self.assertEqual(index.count(), 10000)
                 self.assertEqual(sum(1 for _ in index.work()), 10000)
                 self.assertEqual(sum(1 for _ in index.observed()), 10000)

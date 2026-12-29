@@ -405,6 +405,17 @@ function openEditor(p, onSaved) {
 /* The library panel                                                   */
 /* ------------------------------------------------------------------ */
 
+const VIEW_MODES = [["list", "List"], ["grid", "Grid"], ["tile", "Tile"]];
+const VIEW_KEY = "prompt_library.viewMode";
+function loadViewMode(fallback) {
+  if (fallback && VIEW_MODES.some(([v]) => v === fallback)) return fallback;
+  try {
+    const saved = globalThis.localStorage?.getItem(VIEW_KEY);
+    if (saved && VIEW_MODES.some(([v]) => v === saved)) return saved;
+  } catch {}
+  return "list";
+}
+
 function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
   const lifetime = new AbortController();
   const listRequests = latestRequest(lifetime.signal);
@@ -413,12 +424,16 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
   let collection = initial.collection || "";
   let selectionFilter = "";
   let collectionItems = [];
-  const state = { search: "", filter: "all", sort: "latest", items: [], total: 0, open: new Set(), files: {}, scanText: "" };
+  const state = { search: "", filter: "all", sort: "latest", view: loadViewMode(initial.view), items: [], total: 0, open: new Set(), files: {}, scanText: "" };
   for (const key of ["search", "filter", "sort"]) if (initial[key] !== undefined) state[key] = initial[key];
   let seq = 0;
   let loading = false;
   let nextOffset = 0;
   let searchTimer;
+  const scheduleReload = () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { reload(); }, 250);
+  };
 
   const searchEl = h("input", { class: "pl-input", type: "search", placeholder: "Search prompts, titles and tags" });
   const sortEl = h("select", { class: "pl-input pl-sort", title: "Sort order" }, SORTS.map(([v, l]) => h("option", { value: v }, l)));
@@ -430,7 +445,58 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
     ...[["collection_add","Add to collection"],["collection_remove","Remove from collection"],["tag_add","Add tags"],["tag_remove","Remove tags"],["favorite","Favorite"],["unfavorite","Unfavorite"],["export","Export selected"],["remove","Remove selected"]].map(([value,label]) => h("option", { value }, label)));
   const bulkCollection = h("select", { class: "pl-input", "aria-label": "Target collection" });
   const bulkTags = h("input", { class: "pl-input", placeholder: "Tags, separated by commas", "aria-label": "Bulk tags" });
-  const filters = () => ({ search: state.search, flt: state.filter, collection });
+  const adv = { model: "", lora: "", sampler: "", scheduler: "", seed: "", resolution: "", date_from: "", date_to: "" };
+  if (initial.adv && typeof initial.adv === "object") {
+    for (const key of Object.keys(adv)) if (typeof initial.adv[key] === "string") adv[key] = initial.adv[key];
+  }
+  const advFilters = () => {
+    const out = {};
+    for (const [k, v] of Object.entries(adv)) {
+      if (!v) continue;
+      if (k === "date_from" || k === "date_to") {
+        const ts = Date.parse(k === "date_from" ? `${v}T00:00:00Z` : `${v}T23:59:59Z`);
+        if (Number.isFinite(ts)) out[k] = ts / 1000;
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+  const filters = () => ({ search: state.search, flt: state.filter, collection, ...advFilters() });
+  const advInputs = {};
+  const filtersBtn = btn("Filters", () => { advRow.hidden = !advRow.hidden; }, { small: true });
+  const updateFiltersLabel = () => {
+    const count = Object.values(adv).filter(Boolean).length;
+    filtersBtn.textContent = count ? `Filters (${count})` : "Filters";
+  };
+  const advRow = h("div", { class: "pl-row", hidden: !Object.values(adv).some(Boolean) },
+    ...Object.keys(adv).map((key) => {
+      const isDate = key === "date_from" || key === "date_to";
+      const input = h("input", {
+        class: "pl-input",
+        type: isDate ? "date" : "text",
+        placeholder: isDate ? undefined : key.charAt(0).toUpperCase() + key.slice(1),
+        title: key === "date_from" ? "From date" : key === "date_to" ? "To date" : `Filter by ${key}`,
+        "aria-label": `Filter by ${key.replace("_", " ")}`,
+      });
+      input.value = adv[key];
+      advInputs[key] = input;
+      input.addEventListener("input", () => {
+        adv[key] = input.value.trim();
+        updateFiltersLabel();
+        scheduleReload();
+      });
+      return input;
+    }),
+    btn("Clear filters", () => {
+      for (const key of Object.keys(adv)) {
+        adv[key] = "";
+        advInputs[key].value = "";
+      }
+      updateFiltersLabel();
+      reload();
+    }, { small: true }));
+  updateFiltersLabel();
   selectionFilter = JSON.stringify(filters());
   async function applyBulk() {
     if (!selected.size) return notify("Select entries first.", "warn");
@@ -457,6 +523,7 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
     selectionBar.replaceChildren(h("span", { class: "pl-dim", "aria-live": "polite" }, `${selected.size} selected`),
       btn("Select page", () => { state.items.forEach((item) => selected.add(item.id)); render(); }),
       btn("Select all matching", async () => { const result = await call("/selection", { method: "POST", body: { filters: filters() } }); result.ids.forEach((id) => selected.add(id)); render(); }),
+      selected.size === 2 ? btn("Compare selected", () => { const [a, b] = [...selected]; showCompare(a, b); }) : null,
       btn("Clear selection", () => { selected.clear(); render(); }), bulkAction, bulkCollection, bulkTags, btn("Apply", applyBulk));
   }
   const chipsEl = h("div", { class: "pl-chips" });
@@ -468,21 +535,34 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
   });
 
   searchEl.addEventListener("input", () => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      state.search = searchEl.value.trim();
-      reload();
-    }, 250);
+    state.search = searchEl.value.trim();
+    scheduleReload();
   });
   sortEl.addEventListener("change", () => {
     state.sort = sortEl.value;
     reload();
   });
 
+  const viewButtons = {};
+  const setView = (mode) => {
+    if (!VIEW_MODES.some(([v]) => v === mode)) return;
+    state.view = mode;
+    try { globalThis.localStorage?.setItem(VIEW_KEY, mode); } catch {}
+    listEl.className = `pl-list view-${state.view}`;
+    for (const [v, b] of Object.entries(viewButtons)) b.classList?.toggle?.("on", v === state.view);
+  };
+  const viewSwitch = h("div", { class: "pl-view-switch", role: "group", "aria-label": "View mode" },
+    ...VIEW_MODES.map(([value, label]) => {
+      const b = btn(label, () => setView(value), { small: true, title: `${label} view` });
+      b.classList?.toggle?.("on", value === state.view);
+      viewButtons[value] = b;
+      return b;
+    }));
   const el = h(
     "div",
-    { class: "pl-root" },
-    h("div", { class: "pl-row" }, searchEl, sortEl),
+    { class: "pl-root", tabindex: "-1" },
+    h("div", { class: "pl-row" }, searchEl, sortEl, viewSwitch, filtersBtn),
+    advRow,
     h("div", { class: "pl-row" }, collectionEl, btn("Manage collections", () => manageCollections(reloadAll))),
     chipsEl,
     selectionBar,
@@ -493,6 +573,7 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
       btn("Save current workflow", saveCurrentWorkflow, { title: "Save the prompt used by the workflow open on the canvas" }),
       btn("New prompt", () => openEditor(null, reload)),
       btn("Scan report", showScanReport),
+      btn("Duplicates", showDuplicates),
       btn("Export matching", () => exportSelection({ filters: filters() })),
       btn("Import archive", chooseImport),
       btn("Settings and backups", showLibrarySettings)
@@ -501,14 +582,52 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
     footEl
   );
 
+  let activeIndex = -1;
+  const focusCard = (index) => {
+    const cards = listEl.querySelectorAll ? [...listEl.querySelectorAll(".pl-card")] : [];
+    if (!cards.length) return;
+    activeIndex = Math.max(0, Math.min(cards.length - 1, index));
+    cards.forEach((node, i) => node.classList?.toggle?.("pl-focus", i === activeIndex));
+    cards[activeIndex]?.scrollIntoView?.({ block: "nearest" });
+  };
+  el.addEventListener("keydown", (event) => {
+    if (overlays.length || event.ctrlKey || event.metaKey || event.altKey) return;
+    const tag = event.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (event.key === "/") {
+      event.preventDefault();
+      searchEl.focus?.();
+    } else if (event.key === "ArrowDown" || event.key === "j") {
+      event.preventDefault();
+      focusCard(activeIndex + 1);
+    } else if (event.key === "ArrowUp" || event.key === "k") {
+      event.preventDefault();
+      focusCard(activeIndex <= 0 ? 0 : activeIndex - 1);
+    } else if (event.key === "Enter" && activeIndex >= 0 && state.items[activeIndex]) {
+      event.preventDefault();
+      const id = state.items[activeIndex].id;
+      state.open.has(id) ? state.open.delete(id) : state.open.add(id);
+      render();
+      focusCard(activeIndex);
+    } else if (event.key === "c" && activeIndex >= 0 && state.items[activeIndex]) {
+      event.preventDefault();
+      const item = state.items[activeIndex];
+      copyText(item.positive || item.negative, "Prompt copied");
+    } else if (event.key === "?") {
+      event.preventDefault();
+      notify("Shortcuts: / search · j/k or ↑/↓ navigate · Enter expand · c copy · Esc close modal");
+    }
+  });
+
   async function load(offset = 0, replace = false) {
     if (offset && loading) return;
     loading = true;
     const filterKey = JSON.stringify(filters());
     if (selectionFilter !== filterKey) { selected.clear(); selectionFilter = filterKey; }
+    if (!offset || replace) activeIndex = -1;
     const mine = ++seq;
     const request = listRequests.next();
-    const qs = new URLSearchParams({ search: state.search, filter: state.filter, sort: state.sort, collection, offset, limit: PAGE });
+    const qs = new URLSearchParams({ search: state.search, filter: state.filter, sort: state.sort, collection, offset, limit: PAGE, ...advFilters() });
     let data;
     try { data = await call(`/list?${qs}`, { signal: request.signal }); } finally { request.finish(); if (mine === seq) loading = false; }
     if (mine !== seq || !request.current()) return; // a newer request replaced this one
@@ -540,6 +659,8 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
 
   function render() {
     if (lifetime.signal.aborted) return;
+    listEl.className = `pl-list view-${state.view}`;
+    for (const [v, b] of Object.entries(viewButtons)) b.classList?.toggle?.("on", v === state.view);
     const visibleIds = new Set(state.items.map((item) => item.id));
     for (const id of state.open) if (!visibleIds.has(id)) state.open.delete(id);
     for (const id of Object.keys(state.files)) if (!state.open.has(Number(id))) delete state.files[id];
@@ -768,6 +889,7 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
           targetNode ? btn("Use in node", () => { fillLibraryNode(targetNode, p); onUse?.(); }, { primary: true }) : null,
           btn("Copy both", () => copyText(bothText(p), "Prompts copied"), { title: "Positive prompt followed by the negative prompt" }),
           btn("Edit", () => openEditor(p, reload)),
+          p.origin === "saved" ? btn("History", () => showVersionHistory(p.id, reload)) : null,
 
           btn(
             "Remove",
@@ -791,7 +913,7 @@ function createPanel({ targetNode = null, onUse = null, initial = {} } = {}) {
   return {
     el,
     reload,
-    snapshot: () => ({ search: state.search, filter: state.filter, sort: state.sort, collection, selected: [...selected] }),
+    snapshot: () => ({ search: state.search, filter: state.filter, sort: state.sort, view: state.view, collection, adv: { ...adv }, selected: [...selected] }),
     dispose() {
       lifetime.abort(); listRequests.dispose(); galleries.dispose(); clearTimeout(searchTimer);
       state.items = []; state.files = {}; state.open.clear(); selected.clear(); collectionItems = [];
@@ -936,9 +1058,115 @@ function generationGallery(pid) {
   return container;
 }
 
+async function showCompare(leftId, rightId) {
+  let data;
+  try {
+    data = await call(`/compare?left=${encodeURIComponent(leftId)}&right=${encodeURIComponent(rightId)}`);
+  } catch (error) {
+    return notify(error.message || "Could not compare prompts.", "error");
+  }
+  let close;
+  const diffBlock = (title, lines) => h("div", { class: "pl-block" },
+    h("strong", {}, title),
+    h("div", { class: "pl-pre" }, lines.length ? lines.join("\n") : "No differences."));
+  const metaRows = (data.meta_diff || []).map((row) => h("div", { class: "pl-row" },
+    h("strong", {}, row.key),
+    h("span", { class: row.changed ? "" : "pl-dim" }, `${JSON.stringify(row.left ?? "—")} -> ${JSON.stringify(row.right ?? "—")}`)));
+  close = showOverlay(h("div", { class: "pl-editor" },
+    h("strong", {}, `Compare #${data.left.id} vs #${data.right.id}`),
+    h("div", { class: "pl-dim" }, `Positive similarity: ${Math.round(data.similarity.positive * 100)}% · Negative similarity: ${Math.round(data.similarity.negative * 100)}%${data.diff_truncated ? " · diff truncated" : ""}`),
+    diffBlock("Positive diff", data.positive_diff || []),
+    diffBlock("Negative diff", data.negative_diff || []),
+    h("strong", {}, "Settings"),
+    ...(metaRows.length ? metaRows : [h("div", { class: "pl-dim" }, "No metadata recorded.")]),
+    btn("Close", () => close())), { className: "pl-library" });
+}
+
+async function showDuplicates(threshold = 0.75) {
+  let data;
+  try {
+    data = await call(`/duplicates?threshold=${encodeURIComponent(threshold)}`);
+  } catch (error) {
+    return notify(error.message || "Could not check for duplicates.", "error");
+  }
+  let close;
+  const thresholdSelect = h("select", { class: "pl-input pl-sort", "aria-label": "Similarity threshold" },
+    ...[["0.6", "60% similar"], ["0.75", "75% similar"], ["0.9", "90% similar"], ["1", "Exact (100%)"]].map(([value, label]) =>
+      h("option", { value, selected: Number(value) === Number(threshold) }, label)));
+  thresholdSelect.addEventListener("change", () => {
+    close();
+    showDuplicates(Number(thresholdSelect.value));
+  });
+  const mergeAction = async (keepId, removeId, label) => {
+    try {
+      await call("/duplicates/merge", { method: "POST", body: { keep_id: keepId, remove_id: removeId, relink: true } });
+      notify(label); reloadAll(); close(); await showDuplicates(threshold);
+    } catch (error) { notify(error.message || "Merge failed.", "error"); }
+  };
+  const pairs = (data.pairs || []).map((pair) => h("div", { class: "pl-row" },
+    h("span", {}, `${pair.left_title} ↔ ${pair.right_title} (${Math.round(pair.similarity * 100)}%${pair.exact ? " exact" : ""})`),
+    btn("Compare", () => showCompare(pair.left_id, pair.right_id), { small: true }),
+    btn("Merge → left", () => mergeAction(pair.left_id, pair.right_id, "Merged duplicate into left entry"), { small: true }),
+    btn("Merge → right", () => mergeAction(pair.right_id, pair.left_id, "Merged duplicate into right entry"), { small: true }),
+    btn("Hide right", async () => {
+      try {
+        await call(`/delete/${pair.right_id}`, { method: "POST" });
+        notify("Duplicate hidden"); reloadAll(); close(); await showDuplicates(threshold);
+      } catch (error) { notify(error.message || "Could not hide duplicate.", "error"); }
+    }, { small: true, danger: true })));
+  const seeds = (data.shared_seeds || []).map((group) => h("div", { class: "pl-dim" },
+    `Seed ${group.seed}: ${group.prompts.map((p) => p.title).join(", ")}`));
+  close = showOverlay(h("div", { class: "pl-editor" },
+    h("div", { class: "pl-row" },
+      h("strong", {}, `Duplicate check (scanned ${data.scanned} recent prompts${data.truncated ? ", truncated" : ""})`),
+      thresholdSelect),
+    h("strong", {}, "Similar prompts"),
+    ...(pairs.length ? pairs : [h("div", { class: "pl-dim" }, "No near-duplicate prompts found.")]),
+    h("strong", {}, "Shared seeds"),
+    ...(seeds.length ? seeds : [h("div", { class: "pl-dim" }, "No shared seeds found.")]),
+    btn("Close", () => close())), { className: "pl-narrow" });
+}
+
+async function showVersionHistory(pid, onRestored) {
+  let data;
+  try {
+    data = await call(`/prompts/${encodeURIComponent(pid)}/versions`);
+  } catch (error) {
+    return notify(error.message || "Could not load version history.", "error");
+  }
+  let close;
+  const rows = (data.items || []).map((item) => h("div", { class: "pl-block" },
+    h("div", { class: "pl-dim" }, new Date(item.created_at * 1000).toLocaleString()),
+    item.title ? h("strong", {}, item.title) : null,
+    h("div", { class: "pl-pre" }, bothText(item)),
+    btn("Restore this version", async () => {
+      try {
+        await call(`/prompts/${encodeURIComponent(pid)}/versions/${encodeURIComponent(item.id)}/restore`, { method: "POST" });
+        notify("Prompt version restored"); close(); onRestored?.();
+      } catch (error) {
+        notify(error.message || "Could not restore version.", "error");
+      }
+    }, { small: true })));
+  close = showOverlay(h("div", { class: "pl-editor" },
+    h("strong", {}, `Version history for prompt #${pid}`),
+    ...(rows.length ? rows : [h("div", { class: "pl-dim" }, "No previous versions saved yet.")]),
+    btn("Close", () => close())), { className: "pl-narrow" });
+}
+
+function fmtBytes(n) {
+  const value = Number(n || 0);
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 async function showLibrarySettings() {
-  const settings = await call("/settings");
-  const service = await call("/service");
+  let settings, service, health;
+  try {
+    [settings, service, health] = await Promise.all([call("/settings"), call("/service"), call("/health")]);
+  } catch (error) {
+    return notify(error.message || "Could not load library settings.", "error");
+  }
   const fields = {};
   const labels = { capture_enabled: "Capture outputs while ComfyUI runs", scan_interval: "Scan interval (seconds)",
     include_hidden: "Include hidden output folders", follow_symlinks: "Follow linked files and folders", allowed_external_roots: "Allowed external folders (one absolute path per line)", backup_enabled: "Automatic backups",
@@ -952,9 +1180,40 @@ async function showLibrarySettings() {
     return h("label", { class: "pl-row" }, input, h("span", {}, label));
   });
   const date = (value) => value ? new Date(value * 1000).toLocaleString() : "Not scheduled";
+  const healthBox = h("div", { class: "pl-dim" },
+    `DB: ${fmtBytes(health.database_bytes)} · WAL: ${fmtBytes(health.wal_bytes)} · Previews: ${fmtBytes((health.thumbs_bytes || 0) + (health.previews_bytes || 0))} · ` +
+    `Prompts: ${health.counts?.prompts || 0} · Generations: ${health.counts?.generations || 0} · Missing files: ${health.counts?.missing_files || 0} · ` +
+    `Lock wait max: ${(health.lock?.max_wait_ms || 0).toFixed(1)} ms · Hold max: ${(health.lock?.max_hold_ms || 0).toFixed(1)} ms`);
   let close;
   const content = h("div", { class: "pl-editor" }, h("strong", {}, "Library settings and backups"), ...form,
     h("div", { class: "pl-dim" }, `Capture service: ${service.running ? "running" : "stopped"} · Next scan: ${date(service.next_scan)} · Next backup: ${date(service.next_backup)}`),
+    h("strong", {}, "Library health"),
+    healthBox,
+    h("div", { class: "pl-row" },
+      btn("Check integrity", async () => {
+        try {
+          const result = await call("/health?integrity=1");
+          notify(`Integrity: ${result.integrity_check} · FK issues: ${result.foreign_key_issues}`);
+        } catch (error) {
+          notify(error.message || "Integrity check failed.", "error");
+        }
+      }, { small: true }),
+      btn("Checkpoint WAL", async () => {
+        try {
+          const result = await call("/health/checkpoint", { method: "POST" });
+          notify(`WAL checkpoint: busy=${result.busy}, log=${result.log}, checkpointed=${result.checkpointed}`);
+        } catch (error) {
+          notify(error.message || "WAL checkpoint failed.", "error");
+        }
+      }, { small: true }),
+      btn("Reclaim space", async () => {
+        try {
+          const result = await call("/health/reclaim", { method: "POST" });
+          notify(`Reclaimed ${fmtBytes(result.reclaimed_bytes)} (DB now ${fmtBytes(result.after_bytes)})`);
+        } catch (error) {
+          notify(error.message || "Space reclaim failed.", "error");
+        }
+      }, { small: true })),
     service.last_error ? h("div", { class: "pl-notes" }, service.last_error) : null,
     btn("Save settings", async () => {
       const body = Object.fromEntries(Object.keys(labels).map((key) => [key, key === "allowed_external_roots" ? fields[key].value.split("\n").map((v) => v.trim()).filter(Boolean) : typeof settings[key] === "boolean" ? fields[key].checked : Number(fields[key].value)]));

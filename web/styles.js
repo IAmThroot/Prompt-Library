@@ -27,9 +27,28 @@ export const CSS = `
 .pl-btn.small{padding:2px 8px;font-size:12px}
 .pl-btn.danger:hover{border-color:#d9534f;color:#ef7b77}
 .pl-list{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:6px;padding-right:2px}
+.pl-list.view-grid,.pl-list.view-tile{display:grid;align-content:start}
+.pl-list.view-grid{grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px}
+.pl-list.view-tile{grid-template-columns:repeat(auto-fill,minmax(136px,1fr));gap:6px}
+.pl-list.view-grid .pl-empty,.pl-list.view-tile .pl-empty,.pl-list.view-grid .pl-card.open,.pl-list.view-tile .pl-card.open{grid-column:1 / -1}
+.pl-list.view-grid .pl-card:not(.open) .pl-head{flex-direction:column;gap:6px}
+.pl-list.view-grid .pl-card:not(.open) .pl-thumb{width:100%;height:150px}
+.pl-list.view-grid .pl-card:not(.open) .pl-side{flex-direction:row;justify-content:space-between;align-items:center}
+.pl-list.view-tile .pl-card:not(.open) .pl-head{position:relative;flex-direction:column;gap:4px;padding:4px}
+.pl-list.view-tile .pl-card:not(.open) .pl-head input[type="checkbox"]{position:absolute;top:8px;left:8px;z-index:1}
+.pl-list.view-tile .pl-card:not(.open) .pl-thumb{width:100%;height:124px}
+.pl-list.view-tile .pl-card:not(.open) .pl-clamp,.pl-list.view-tile .pl-card:not(.open) .pl-tags,.pl-list.view-tile .pl-card:not(.open) .pl-btn{display:none}
+.pl-list.view-tile .pl-card:not(.open) .pl-title{font-size:12px}
+.pl-list.view-tile .pl-card:not(.open) .pl-side{position:absolute;top:6px;right:6px;z-index:1;flex-direction:row}
+.pl-list.view-tile .pl-card:not(.open) .pl-star{text-shadow:0 1px 2px rgba(0,0,0,.85)}
+.pl-view-switch{display:inline-flex;border:1px solid var(--pl-line);border-radius:5px;overflow:hidden;flex:none}
+.pl-view-switch .pl-btn{border:0;border-radius:0;padding:4px 8px;font-size:12px}
+.pl-view-switch .pl-btn+.pl-btn{border-left:1px solid var(--pl-line)}
+.pl-view-switch .pl-btn.on{background:var(--pl-accent);color:#fff}
 .pl-empty{padding:24px 12px;text-align:center;color:var(--pl-dim)}
 .pl-card{border:1px solid var(--pl-line);border-radius:6px;background:var(--pl-field);flex:none}
 .pl-card.open{border-color:var(--pl-accent)}
+.pl-card.pl-focus{outline:2px solid var(--pl-accent);outline-offset:1px}
 .pl-head{display:flex;gap:10px;padding:8px;cursor:pointer}
 .pl-thumb{width:56px;height:56px;border-radius:4px;object-fit:cover;flex:none;background:var(--pl-panel)}
 .pl-thumb.empty{display:flex;align-items:center;justify-content:center;color:var(--pl-dim);font-size:11px;border:1px dashed var(--pl-line)}

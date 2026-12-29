@@ -74,6 +74,11 @@ class HTTPTests(unittest.TestCase):
                             response = await client.post(path, data=body, headers={'Content-Type': 'application/json'})
                             self.assertEqual(response.status, 400)
                             self.assertIn('error', await response.json())
+                    with patch.object(adapters.routes, 'MAX_JSON_BODY', 32):
+                        response = await client.post('/save', data='{"positive":"' + 'x' * 64 + '"}',
+                                                     headers={'Content-Type': 'application/json'})
+                        self.assertEqual(response.status, 413)
+                        self.assertIn('error', await response.json())
                     response = await client.get('/report?offset=1&limit=1')
                     data = await response.json()
                     self.assertEqual(data['total'], 3)

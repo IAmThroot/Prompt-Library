@@ -298,7 +298,13 @@ def collection_delete(cid):
         conn.execute('DELETE FROM collections WHERE id=?', (cid,))
 
 
+_STRING_FILTERS = {'search', 'flt', 'collection', 'model', 'lora', 'sampler', 'scheduler', 'seed', 'resolution'}
+_DATE_FILTERS = {'date_from', 'date_to'}
+_ALLOWED_FILTERS = _STRING_FILTERS | _DATE_FILTERS
+
+
 def validate_selection(selection):
+    import math
     if not isinstance(selection, dict) or set(selection) not in ({'ids'}, {'filters'}):
         raise ValueError('Provide exactly one explicit selection: ids or filters')
     if 'ids' in selection:
@@ -306,10 +312,14 @@ def validate_selection(selection):
             raise ValueError('Selection ids must be positive integers')
     else:
         filters = selection['filters']
-        if not isinstance(filters, dict) or set(filters) - {'search', 'flt', 'collection'}:
+        if not isinstance(filters, dict) or set(filters) - _ALLOWED_FILTERS:
             raise ValueError('Invalid selection filters')
-        if any(not isinstance(v, str) and not (k == 'collection' and v is None) for k, v in filters.items()):
-            raise ValueError('Invalid selection filter value')
+        for k, v in filters.items():
+            if k in _DATE_FILTERS:
+                if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)):
+                    raise ValueError('Invalid selection filter value')
+            elif not isinstance(v, str) and not (k == 'collection' and v is None):
+                raise ValueError('Invalid selection filter value')
 
 
 def iter_selected_ids(selection):
@@ -321,7 +331,7 @@ def iter_selected_ids(selection):
                 yield row[0]
     else:
         filters = selection.get('filters', {})
-        allowed = {k: v for k, v in filters.items() if k in ('search', 'flt', 'collection')}
+        allowed = {k: v for k, v in filters.items() if k in _ALLOWED_FILTERS}
         yield from db.iter_matching_ids(**allowed)
 
 

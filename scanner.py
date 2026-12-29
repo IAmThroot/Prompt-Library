@@ -119,7 +119,7 @@ def _scan_indexed(index, force, include_hidden=False, follow_symlinks=False):
         if not pid or mtype not in ('image', 'video'):
             return
         stat = os.stat(full)
-        key = (root, rel, stat.st_mtime_ns, stat.st_size)
+        key = (root, rel, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
         failed = _preview_failures.get(key)
         if failed and not force and failed['retry_at'] > time.time():
             count('thumbnail_retry_wait')
@@ -220,9 +220,9 @@ def _scan_indexed(index, force, include_hidden=False, follow_symlinks=False):
                     db.record_file(conn, rel, None, mtype, st.st_mtime, st.st_size,
                                    root, state="deferred", error="Waiting for file to finish writing")
                 continue
-            index.enqueue((rel, full, mtype, st.st_mtime, st.st_size))
+            index.enqueue((rel, full, mtype, st.st_mtime, st.st_size, str(st.st_mtime_ns), str(st.st_dev), str(st.st_ino)))
     status["total"] = index.count()
-    for rel, full, mtype, mtime, size in index.work():
+    for rel, full, mtype, mtime, size, mtime_ns, device, inode in index.work():
         if _stopping:
             return None
         meta, mtype, error = extract.read_media(full, mtype)
@@ -233,7 +233,7 @@ def _scan_indexed(index, force, include_hidden=False, follow_symlinks=False):
             if not error:
                 result = extract.extract_from_metadata(meta, rel)
             after = os.stat(full)
-            if (after.st_mtime, after.st_size) != (mtime, size):
+            if (str(after.st_mtime_ns), after.st_size, str(after.st_dev), str(after.st_ino)) != (mtime_ns, size, device, inode):
                 error = "File changed during metadata read; retrying"
                 result = None
         except Exception as exc:

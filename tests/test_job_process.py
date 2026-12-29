@@ -127,3 +127,46 @@ a.restore_backup(bid)
         self.assertFalse(archives.restore_recovery.journal_path().exists())
         self.assertFalse(db._blocked_for_recovery)
         self.assertGreaterEqual(len(archives.list_backups()), 2)
+
+    def test_executor_continues_after_failure_and_handles_started_cancel(self):
+        executor = service.job_executor.Executor()
+        started = threading.Event()
+        release = threading.Event()
+        try:
+            def fail():
+                started.set()
+                release.wait(2)
+                raise RuntimeError('boom')
+            first = executor.submit(fail)
+            second = executor.submit(lambda: 'recovered')
+            self.assertTrue(started.wait(1))
+            self.assertFalse(first.cancel())
+            release.set()
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                first.result(timeout=2)
+            self.assertEqual(second.result(timeout=2), 'recovered')
+        finally:
+            executor.shutdown(wait=True)
+
+    def test_scanner_detects_replacement_with_same_mtime_and_size(self):
+        import os
+        from types import SimpleNamespace
+        path = self.output / 'replaced.png'
+        path.write_bytes(b'1234567890')
+        os.utime(path, (time.time() - 10, time.time() - 10))
+        st = os.stat(path)
+        swapped = SimpleNamespace(st_mtime=st.st_mtime, st_mtime_ns=st.st_mtime_ns,
+                                  st_size=st.st_size, st_dev=st.st_dev, st_ino=st.st_ino + 1)
+        real_stat = os.stat
+        calls = {'count': 0}
+        def fake_stat(target, *args, **kwargs):
+            if str(target) == str(path):
+                calls['count'] += 1
+                if calls['count'] >= 2:
+                    return swapped
+            return real_stat(target, *args, **kwargs)
+        with patch.object(scanner.extract, 'read_media', return_value=({'parameters': 'prompt'}, 'image', None)), \
+             patch.object(scanner.os, 'stat', side_effect=fake_stat):
+            scanner._scan(True)
+        self.assertEqual(db.known_files()['replaced.png']['status'], 'failed')
+        self.assertIn('changed during metadata read', db.known_files()['replaced.png']['error'])
