@@ -151,16 +151,17 @@ a.restore_backup(bid)
     def test_scanner_detects_replacement_with_same_mtime_and_size(self):
         import os
         from types import SimpleNamespace
-        path = self.output / 'replaced.png'
+        path = Path(db.output_root()) / 'replaced.png'
         path.write_bytes(b'1234567890')
         os.utime(path, (time.time() - 10, time.time() - 10))
         st = os.stat(path)
         swapped = SimpleNamespace(st_mtime=st.st_mtime, st_mtime_ns=st.st_mtime_ns,
                                   st_size=st.st_size, st_dev=st.st_dev, st_ino=st.st_ino + 1)
         real_stat = os.stat
+        target_norm = os.path.normcase(os.path.realpath(path))
         calls = {'count': 0}
         def fake_stat(target, *args, **kwargs):
-            if str(target) == str(path):
+            if os.path.normcase(os.path.realpath(target)) == target_norm:
                 calls['count'] += 1
                 if calls['count'] >= 2:
                     return swapped

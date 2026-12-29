@@ -48,11 +48,12 @@ class FeatureTests(unittest.TestCase):
 
     def test_gallery_revisions_trust_and_overwrite(self):
         p=self.file('image.png');stat=p.stat();pid=self.save()
+        root=db.output_root()
         with db.db() as conn:
-            aid=library.asset(conn,str(self.output),p.name,stat.st_mtime,stat.st_size,'image',True)
-            db.record_file(conn,p.name,pid,'image',stat.st_mtime,stat.st_size,result={'positive':'main'})
+            aid=library.asset(conn,root,p.name,stat.st_mtime,stat.st_size,'image',True)
+            db.record_file(conn,p.name,pid,'image',stat.st_mtime,stat.st_size,root=root,result={'positive':'main'})
             conn.execute('INSERT INTO generations(prompt_id,root,path,mtime,size,extractor,snapshot,created_at,asset_id) VALUES (?,?,?,?,?,?,?,?,?)',
-                         (pid,str(self.output),p.name,stat.st_mtime,stat.st_size,0,'{}',time.time(),aid))
+                         (pid,root,p.name,stat.st_mtime,stat.st_size,0,'{}',time.time(),aid))
         gallery=library.gallery(pid)
         self.assertEqual(gallery['total'],1);self.assertTrue(gallery['items'][0]['available'])
         p.write_bytes(b'different file')
@@ -447,18 +448,19 @@ class FeatureTests(unittest.TestCase):
         stat_vid = p_vid.stat()
         stat_aud = p_aud.stat()
 
+        root = db.output_root()
         with db.db() as conn:
-            aid_img = library.asset(conn, str(self.output), 'gallery/test.png', stat_img.st_mtime, stat_img.st_size, 'image', True)
-            aid_vid = library.asset(conn, str(self.output), 'gallery/test.mp4', stat_vid.st_mtime, stat_vid.st_size, 'video', True)
-            aid_aud = library.asset(conn, str(self.output), 'gallery/test.flac', stat_aud.st_mtime, stat_aud.st_size, 'audio', True)
+            aid_img = library.asset(conn, root, 'gallery/test.png', stat_img.st_mtime, stat_img.st_size, 'image', True)
+            aid_vid = library.asset(conn, root, 'gallery/test.mp4', stat_vid.st_mtime, stat_vid.st_size, 'video', True)
+            aid_aud = library.asset(conn, root, 'gallery/test.flac', stat_aud.st_mtime, stat_aud.st_size, 'audio', True)
 
             for aid, path, st, mtype in [(aid_img, 'gallery/test.png', stat_img, 'image'),
                                          (aid_vid, 'gallery/test.mp4', stat_vid, 'video'),
                                          (aid_aud, 'gallery/test.flac', stat_aud, 'audio')]:
-                db.record_file(conn, path, pid, mtype, st.st_mtime, st.st_size, result={'positive': 'gallery test'})
+                db.record_file(conn, path, pid, mtype, st.st_mtime, st.st_size, root=root, result={'positive': 'gallery test'})
                 conn.execute('''INSERT INTO generations(prompt_id,root,path,mtime,size,extractor,snapshot,created_at,asset_id)
                                 VALUES (?,?,?,?,?,?,?,?,?)''',
-                             (pid, str(self.output), path, st.st_mtime, st.st_size, 1, json.dumps({'positive': f'{mtype} snapshot'}), time.time(), aid))
+                             (pid, root, path, st.st_mtime, st.st_size, 1, json.dumps({'positive': f'{mtype} snapshot'}), time.time(), aid))
 
         # Create previews for each asset
         for aid in (aid_img, aid_vid, aid_aud):
