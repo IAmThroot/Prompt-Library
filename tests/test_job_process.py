@@ -112,7 +112,7 @@ a = importlib.import_module(p.__name__ + '.archives')
 original = a.backup_database
 def crash(source, target):
     original(source, target)
-    if target.execute('PRAGMA database_list').fetchone()[2] == database:
+    if os.path.normcase(os.path.realpath(target.execute('PRAGMA database_list').fetchone()[2])) == os.path.normcase(os.path.realpath(database)):
         os._exit(17)
 a.backup_database = crash
 a.restore_backup(bid)

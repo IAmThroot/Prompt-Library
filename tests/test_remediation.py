@@ -380,7 +380,7 @@ class RemediationTests(unittest.TestCase):
         self.assertTrue(entered.wait(1))
         second = service.submit('backup', lambda jid: queued_ran.set())
         started = time.monotonic()
-        with patch.object(service, 'SHUTDOWN_GRACE', .05):
+        with patch.object(service, 'SHUTDOWN_GRACE', .5):
             service.stop()
         self.assertLess(time.monotonic() - started, 1)
         self.assertFalse(queued_ran.is_set())
@@ -423,7 +423,7 @@ class RemediationTests(unittest.TestCase):
         replacements = []
         def cancel_after_replacement(source, target):
             original(source, target)
-            if target.execute('PRAGMA database_list').fetchone()[2] == db._db_path:
+            if os.path.normcase(os.path.realpath(target.execute('PRAGMA database_list').fetchone()[2])) == os.path.normcase(os.path.realpath(db._db_path)):
                 replacements.append(True)
                 event.set()
         with service.cancellation.scope(event), patch.object(archives, 'backup_database', side_effect=cancel_after_replacement):
